@@ -26,6 +26,9 @@ main :: ()
 
     while !rl.WindowShouldClose()
     {
+        now := rl.GetTime();
+        g.dt = cast(float) clamp(now - g.last_time, 0.0, 0.1);
+        g.last_time = now;
         g.sw = xx rl.GetScreenWidth();
         g.sh = xx rl.GetScreenHeight();
         g.mouse = rl.GetMousePosition();
@@ -68,8 +71,7 @@ main :: ()
             case .SAILING; travel_screen();
             case .END;     end_screen();
         }
-        draw_toast();
-        rl.EndDrawing();
+        draw_toast();        rl.EndDrawing();
         reset_temporary_storage();
     }
     rl.CloseWindow();

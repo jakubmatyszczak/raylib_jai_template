@@ -54,10 +54,15 @@ island_screen :: ()
     debug_input();
     g.deck_hover = deck_slot_at_mouse();
 
-    rl.ClearBackground(ifx isl.storm_on then COL_SKY_STORM else COL_SKY);
+    // Storm darkens the whole scene and shifts the sky color; both ease in and out instead of snapping
+    target := ifx isl.storm_on then 1.0 else 0.0;
+    g.storm_dark += clamp(target - g.storm_dark, -g.dt, g.dt);
+    rl.ClearBackground(mix(COL_SKY, COL_SKY_STORM, g.storm_dark));
+
     rl.BeginMode3D(g.cam);
     draw_world();
     rl.EndMode3D();
+    if g.storm_dark > 0 rl.DrawRectangle(0, 0, xx g.sw, xx g.sh, .{0, 0, 20, cast(u8)(90 * g.storm_dark)});
 
     draw_tile_tip();
     draw_deck_tip();
@@ -70,7 +75,7 @@ island_screen :: ()
         if boat_wrecked() msg = tprint("% - BOAT WRECKED: repair it or the crew is stranded", msg);
         text(g.sw / 2 - 260, TOP_BAR_H + 10, msg, 24, rl.RED);
     }
-    help := "WASD/RMB pan, Q/E or MMB rotate, wheel zoom, Space pause, Tab speed, Esc cancel | F1 storm F2 shelter F3 paths F4 +res F5 +1 day F6 fog";
+    help := "WASD/RMB pan, Q/E or MMB rotate, wheel zoom, Space pause, Tab speed, Esc cancel | F1 storm F2 wind F3 paths F4 +res F5 +1 day F6 fog F8 storm now";
     panel(rect(0, g.sh - BUILD_BAR_H - 24, cast(float) rl.MeasureText(temp_c_string(help), 16) + 20, 24));
     text(10, g.sh - BUILD_BAR_H - 20, help, 16, COL_DIM);
 
@@ -123,11 +128,12 @@ camera_input :: ()
 debug_input :: ()
 {
     if rl.IsKeyPressed(.KEY_F1) g.show_storm = !g.show_storm;
-    if rl.IsKeyPressed(.KEY_F2) g.show_shelter = !g.show_shelter;
+    if rl.IsKeyPressed(.KEY_F2) g.show_wind = !g.show_wind;
     if rl.IsKeyPressed(.KEY_F3) g.show_paths = !g.show_paths;
     if rl.IsKeyPressed(.KEY_F4) for * isl.buildings[0].stock it.* += 50;  // building 0 is the dock
     if rl.IsKeyPressed(.KEY_F5) for 1..TICKS_PER_HOUR * HOURS_PER_DAY if run.phase == .ISLAND run_tick();
     if rl.IsKeyPressed(.KEY_F6) debug_no_fog = !debug_no_fog;
+    if rl.IsKeyPressed(.KEY_F8) && !isl.storm_on isl.storm_timer = 1.0 / TICKS_PER_HOUR;  // storm starts next tick
 }
 
 // Marches the mouse ray down through the scene; first tile whose content it enters wins (so trees are picked by their canopy).
@@ -146,6 +152,182 @@ mouse_tile :: () -> int, int
         p = p + step;
     }
     return cast(int) floor(p.x), cast(int) floor(p.z);
+}
+
+// ---------- Wind flow visualization ----------
+// Particles drift through a wind field and leave fading trails, like a flow map: trail density, speed and brightness
+// show wind strength, their curves show the wind bending around obstacles. Presentation only, not used by the sim.
+
+WIND_PARTICLES  :: 1500;
+WIND_TRAIL      :: 16;     // stored trail points per particle
+WIND_STEP       :: 0.06;   // seconds between trail points
+WIND_SPEED      :: 2.4;    // tiles per second per unit of storm intensity
+WIND_MIN_SPEED  :: 0.3;    // so calm areas still show direction
+WIND_BEND       :: 2.5;    // how strongly the flow turns away from obstacles ahead
+WIND_CALM_ALPHA :: 0.6;    // brightness outside the storm band (forecast)
+WIND_Y          :: 0.08;   // trail height above the ground
+
+Wind_Particle :: struct
+{
+    pos: Vector2;                  // map XZ
+    trail: [WIND_TRAIL]Vector2;    // ring buffer, newest at head
+    head, count: int;
+    t, life: float;                // age and lifespan, seconds
+    step: float;                   // time since the last trail point
+}
+
+wind_p: [WIND_PARTICLES]Wind_Particle;
+wind: [N]Vector2;                  // wind vector at each tile center
+wind_rng: u64 = 88172645463325252; // own RNG: must not disturb the sim's deterministic run.rng
+
+wind_rand :: () -> float
+{
+    wind_rng ^= wind_rng << 13;
+    wind_rng ^= wind_rng >> 7;
+    wind_rng ^= wind_rng << 17;
+    return cast(float)(wind_rng % 1000000) / 1000000.0;
+}
+
+// How much a tile obstructs the wind (0..1).
+wind_block :: (i: int) -> float
+{
+    v := 0.0;
+    if isl.tiles[i] == .TREE v = 1;
+    else if isl.tiles[i] == .STONE v = 0.6;
+    b := isl.bld[i];
+    if b >= 0
+    {
+        k := isl.buildings[b].kind;
+        if k == .WINDBREAK v = 1;
+        else if k != .ROAD && k != .FARM v = max(v, 0.5);
+    }
+    return v;
+}
+
+wind_update_field :: ()
+{
+    // Smoothed obstacle density, so the flow starts turning before it reaches an obstacle
+    blk, tmp: [N]float;
+    for i: 0..N-1 blk[i] = wind_block(i);
+    for 1..2
+    {
+        for y: 0..MAP_SIZE-1  for x: 0..MAP_SIZE-1
+        {
+            s, n := 0.0, 0.0;
+            for oy: -1..1  for ox: -1..1  if in_map(x + ox, y + oy) { s += blk[ti(x + ox, y + oy)]; n += 1; }
+            tmp[ti(x, y)] = s / n;
+        }
+        blk = tmp;
+    }
+    S :: (x: int, y: int) -> float #expand { return ifx in_map(x, y) then `blk[ti(x, y)] else 0.0; }
+
+    // Wind blows +Z (storm travel). It turns away from the side with more obstacles just downstream.
+    for y: 0..MAP_SIZE-1  for x: 0..MAP_SIZE-1
+    {
+        ahead := (S(x + 1, y + 1) + S(x + 1, y + 2)) - (S(x - 1, y + 1) + S(x - 1, y + 2));
+        dir := Vector2.{clamp(-ahead * WIND_BEND * 0.5, -1.5, 1.5), 1};
+        wind[ti(x, y)] = dir * (isl.intensity[ti(x, y)] / length(dir));
+    }
+}
+
+// Bilinear sample between tile centers.
+wind_at :: (p: Vector2) -> Vector2
+{
+    fx, fz := p.x - 0.5, p.y - 0.5;
+    x0, z0 := cast(int) floor(fx), cast(int) floor(fz);
+    tx, tz := fx - cast(float) x0, fz - cast(float) z0;
+    W :: (x: int, z: int) -> Vector2 { return wind[ti(clamp(x, 0, MAP_SIZE - 1), clamp(z, 0, MAP_SIZE - 1))]; }
+    a := W(x0, z0) * (1 - tx) + W(x0 + 1, z0) * tx;
+    b := W(x0, z0 + 1) * (1 - tx) + W(x0 + 1, z0 + 1) * tx;
+    return a * (1 - tz) + b * tz;
+}
+
+wind_respawn :: (p: *Wind_Particle)
+{
+    // Prefer revealed tiles: particles under fog are never drawn
+    for 1..8
+    {
+        p.pos = .{wind_rand() * MAP_SIZE, wind_rand() * MAP_SIZE};
+        if visible(ti(cast(int) p.pos.x, cast(int) p.pos.y)) break;
+    }
+    p.t, p.life, p.step = 0, 1.5 + 2.5 * wind_rand(), 0;
+    p.head, p.count = 0, 1;
+    p.trail[0] = p.pos;
+}
+
+draw_wind :: (dt: float)
+{
+    wind_update_field();
+    for * p: wind_p
+    {
+        p.t += dt;
+        if p.t >= p.life || p.pos.x < 0 || p.pos.y < 0 || p.pos.x >= MAP_SIZE || p.pos.y >= MAP_SIZE wind_respawn(p);
+        v := wind_at(p.pos);
+        m := length(v);
+        if m > 0.0001 p.pos += v * (WIND_SPEED * (WIND_MIN_SPEED + m) / m * dt);
+        p.step += dt;
+        if p.step >= WIND_STEP
+        {
+            p.step = 0;
+            p.head = (p.head + 1) % WIND_TRAIL;
+            p.trail[p.head] = p.pos;
+            p.count = min(p.count + 1, WIND_TRAIL);
+        }
+
+        // Trail: bright at the head, fading toward the tail; fades in/out over the particle's life
+        life_a := clamp(min(p.t, p.life - p.t) / 0.3, 0.0, 1.0);
+        prev := p.pos;
+        for k: 0..p.count-1
+        {
+            q := p.trail[(p.head - k + WIND_TRAIL) % WIND_TRAIL];
+            tx, tz := cast(int) floor(prev.x), cast(int) floor(prev.y);
+            if in_map(tx, tz) && visible(ti(tx, tz))
+            {
+                strength := clamp(0.5 + length(wind_at(prev)) / TIER2, 0.0, 1.0);
+                band := ifx in_wave(tz) then 1.0 else WIND_CALM_ALPHA;
+                a := strength * band * life_a * (1 - cast(float) k / WIND_TRAIL);
+                if a > 0.02 rl.DrawLine3D(.{prev.x, WIND_Y, prev.y}, .{q.x, WIND_Y, q.y}, .{255, 255, 255, cast(u8)(a * 255)});
+            }
+            prev = q;
+        }
+    }
+}
+
+// ---------- Dust ----------
+// Dust knocked up from bare ground by storm wind. Stateless: each puff's timing and spot come from hashes,
+// so there is no particle memory to update.
+
+DUST_MIN_WIND :: 0.2;   // tiles with at least this wind strength shed dust
+DUST_SPEED    :: 4.0;   // puff life runs this many times faster than real time (same drift, so moves faster)
+
+draw_dust :: (time: float)
+{
+    if !isl.storm_on return;
+    for i: 0..N-1
+    {
+        v := isl.intensity[i];
+        if v < DUST_MIN_WIND || !in_wave(i / MAP_SIZE) || !visible(i) continue;
+        if isl.tiles[i] != .GROUND && isl.tiles[i] != .FERTILE continue;
+        b := isl.bld[i];
+        if b >= 0 && isl.buildings[b].kind != .ROAD && isl.buildings[b].kind != .FARM continue;
+
+        x0, z0 := cast(float)(i % MAP_SIZE), cast(float)(i / MAP_SIZE);
+        n := clamp(cast(int)(v * 8) + 4, 4, 12);  // stronger wind, more puffs
+        for k: 0..n-1
+        {
+            s := i * 32 + k;
+            p := time * DUST_SPEED / (1.2 + hash(s + 3)) + hash(s);  // each puff loops with its own period and phase
+            cycle := floor(p);
+            f := p - cycle;                              // 0..1 through the puff's life
+            seed := s + cast(int) cycle * 131;           // new spot every loop
+            px := x0 + hash(seed + 5);
+            pz := z0 + hash(seed + 9) + f * (0.4 + 0.3 * v);       // blown downwind (+Z)
+            py := 0.02 + sin(f * PI) * (0.15 + 0.1 * v);           // lifts, then settles
+            sz := 0.08 + 0.14 * f;                                 // spreads as it goes
+            a := (1 - f) * min(1.0, f * 6) * (0.6 + 0.4 * min(1.0, v)) * 230 * g.storm_dark;
+            if a >= 2 box(px, py, pz, sz, sz * 0.7, sz, .{230, 215, 180, cast(u8) a});
+        }
+    }
 }
 
 // ---------- Ship deck ----------
@@ -399,6 +581,70 @@ tile_quad :: (i: int, y: float, col: rl.Color)
     rl.rlEnd();
 }
 
+// Tile quad with a separate alpha per corner: (x0,z0) (x1,z0) (x1,z1) (x0,z1) for tile i.
+tile_quad_corners :: (i: int, y: float, col: rl.Color, a00: float, a10: float, a11: float, a01: float)
+{
+    x0, z0 := cast(float)(i % MAP_SIZE), cast(float)(i / MAP_SIZE);
+    x1, z1 := x0 + 1, z0 + 1;
+    V :: (x: float, z: float, a: float) #expand
+    {
+        rl.rlColor4ub(`col.r, `col.g, `col.b, cast(u8)(clamp(a, 0.0, 1.0) * 255));
+        rl.rlVertex3f(x, `y, z);
+    }
+    rl.rlCheckRenderBatchLimit(4);
+    rl.rlBegin(rl.RL_QUADS);
+    V(x0, z1, a01); V(x1, z1, a11); V(x1, z0, a10); V(x0, z0, a00);  // same winding as quad()
+    rl.rlEnd();
+}
+
+// Ground tints that blend across tile edges: storm band shadow (slides with the front) and red wind damage (F2).
+draw_smooth_overlays :: ()
+{
+    CN :: MAP_SIZE + 1;  // corners per side
+
+    // Red: per-tile alpha, averaged to corners. Water and fog count as 0, so tints fade out at coasts and fog edges.
+    red_c: [] float;
+    if g.show_wind
+    {
+        red := NewArray(N, float,, allocator = temp);
+        for i: 0..N-1
+        {
+            v := isl.intensity[i];
+            if isl.tiles[i] != .WATER && visible(i) && v > 0.001 red[i] = 0.25 + 0.5 * clamp(v / TIER3, 0.0, 1.0);
+        }
+        red_c = NewArray(CN * CN, float,, allocator = temp);
+        for cz: 0..MAP_SIZE  for cx: 0..MAP_SIZE
+        {
+            s := 0.0;
+            for oz: cz-1..cz  for ox: cx-1..cx  if in_map(ox, oz) s += red[ti(ox, oz)];
+            red_c[cz * CN + cx] = s / 4;
+        }
+    }
+
+    // Storm band shadow per corner row, from the exact front position, with 2-row soft edges
+    front, half := storm_front(), STORM_WAVE_ROWS / 2.0;
+    SH :: (z: int) -> float #expand
+    {
+        if !isl.storm_on return 0;
+        return clamp((`half - abs(cast(float) z - `front)) / 2.0, 0.0, 1.0) * 0.43 * g.storm_dark;
+    }
+
+    for i: 0..N-1
+    {
+        if isl.tiles[i] == .WATER || !visible(i) continue;
+        x, z := i % MAP_SIZE, i / MAP_SIZE;
+        y := tile_top(i);
+        s0, s1 := SH(z), SH(z + 1);
+        if s0 > 0.004 || s1 > 0.004 tile_quad_corners(i, y + 0.02, .{0, 0, 15, 255}, s0, s0, s1, s1);
+        if red_c.count
+        {
+            a00, a10 := red_c[z * CN + x], red_c[z * CN + x + 1];
+            a01, a11 := red_c[(z + 1) * CN + x], red_c[(z + 1) * CN + x + 1];
+            if a00 + a10 + a11 + a01 > 0.016 tile_quad_corners(i, y + 0.03, .{220, 30, 30, 255}, a00, a10, a11, a01);
+        }
+    }
+}
+
 // Rectangle outline on the ground, in tile units.
 ground_outline :: (x0: float, z0: float, x1: float, z1: float, col: rl.Color)
 {
@@ -508,7 +754,7 @@ draw_world :: ()
     // Tinted red when hungry, some carry goods on the head.
     rl.rlDrawRenderBatchActive();
     rl.BeginShaderMode(g.cutout);
-    dt := min(rl.GetFrameTime(), 0.05);
+    dt := min(g.dt, 0.05);
     cr, sr := cos(g.cam_yaw), sin(g.cam_yaw);
     // Groups idle on the same tile share one big circle, each taking a pie slice of it
     on_tile := NewArray(N, s32,, allocator = temp);
@@ -607,14 +853,16 @@ draw_world :: ()
     // Translucent pass: overlays, placement ghost, storm wave. Depth-tested but not written.
     rl.rlDrawRenderBatchActive();
     rl.rlDisableDepthMask();
-    for i: 0..N-1
+    draw_smooth_overlays();
+    if !g.show_wind for i: 0..N-1  // classic tier tiles when the wind view is off
     {
         if isl.tiles[i] == .WATER || !visible(i) continue;
         tier := -1;
         if in_wave(i / MAP_SIZE) || g.show_storm tier = isl.tier[i];
         if tier > 0 tile_quad(i, tile_top(i) + 0.03, TIER_COLORS[tier]);
-        if g.show_shelter && isl.shelter[i] > 0 tile_quad(i, tile_top(i) + 0.04, .{40, 120, 255, cast(u8)(isl.shelter[i] * 180)});
     }
+    draw_dust(time);
+    if g.show_wind draw_wind(dt);
 
     if g.tool >= 0 && !g.over_ui
     {
@@ -636,13 +884,21 @@ draw_world :: ()
         if z1 > z0
         {
             box(MAP_SIZE / 2.0, 0, (z0 + z1) / 2, MAP_SIZE, WAVE_H, z1 - z0, .{40, 50, 90, 70});
+            // Rain driven by the wind: drops drift along the storm's travel direction (+Z, north to south) as they fall
+            RAIN_SLANT :: 0.7;   // horizontal drift per unit of fall (0 = vertical)
+            STREAK     :: 0.5;   // streak length in fall units
+            band := z1 - z0;
             for k: 0..399
             {
-                rx := hash(k) * MAP_SIZE;
-                rz := z0 + hash(k + 1000) * (z1 - z0);
                 fall := time * 1.6 + hash(k + 2000);
-                ry := WAVE_H * (1 - (fall - floor(fall)));
-                rl.DrawLine3D(.{rx, ry, rz}, .{rx - 0.08, ry - 0.5, rz + 0.12}, .{190, 200, 235, 170});
+                cycle := cast(int) floor(fall);
+                f := fall - cast(float) cycle;                       // 0 at the top, 1 at the ground
+                seed := k + cycle * 7919;                            // new spot every time the drop respawns
+                rx := hash(seed) * MAP_SIZE;
+                rz := hash(seed + 1000) * band + f * WAVE_H * RAIN_SLANT;
+                rz = z0 + rz - floor(rz / band) * band;              // wrap inside the storm band
+                ry := WAVE_H * (1 - f);
+                rl.DrawLine3D(.{rx, ry, rz}, .{rx, ry + STREAK, rz - STREAK * RAIN_SLANT}, .{190, 200, 235, 170});
             }
         }
     }

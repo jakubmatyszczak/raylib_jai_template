@@ -23,7 +23,10 @@ Globals :: struct
     deck_hover := -1;           // deck slot under the mouse this frame
     last_island: int;           // to reset camera on new island
     show_storm: bool;
-    show_shelter: bool;
+    show_wind := true;          // F2: wind flow trails + red damage regions
+    storm_dark: float;          // 0..1, eased toward 1 while a storm is on (scene darkening)
+    dt: float;                  // real seconds since last frame (from GetTime; GetFrameTime can report 0)
+    last_time: float64;
     show_paths: bool;
     dude_tex: rl.Texture2D;     // worker billboard sprite
     cutout: rl.Shader;          // discards transparent texels so sprites don't write depth there
@@ -38,7 +41,7 @@ toast :: (s: string) { g.toast_msg = s; g.toast_t = 2.5; }
 draw_toast :: ()
 {
     if g.toast_t <= 0 return;
-    g.toast_t -= rl.GetFrameTime();
+    g.toast_t -= g.dt;
     w := cast(float) rl.MeasureText(temp_c_string(g.toast_msg), 24);
     panel(rect(g.sw / 2 - w / 2 - 12, TOP_BAR_H + 44, w + 24, 36));
     text(g.sw / 2 - w / 2, TOP_BAR_H + 50, g.toast_msg, 24, rl.YELLOW);
