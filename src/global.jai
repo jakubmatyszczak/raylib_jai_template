@@ -26,8 +26,23 @@ Globals :: struct
     dude_tex: rl.Texture2D;     // worker billboard sprite
     cutout: rl.Shader;          // discards transparent texels so sprites don't write depth there
     dude_seed: int;             // gives each crowd sprite its own personality
+    toast_msg: string;          // short status message (string literals only)
+    toast_t: float;             // seconds left to show it
 }
 g: Globals;
+
+toast :: (s: string) { g.toast_msg = s; g.toast_t = 2.5; }
+
+draw_toast :: ()
+{
+    if g.toast_t <= 0 return;
+    g.toast_t -= rl.GetFrameTime();
+    w := cast(float) rl.MeasureText(temp_c_string(g.toast_msg), 24);
+    panel(rect(g.sw / 2 - w / 2 - 12, TOP_BAR_H + 44, w + 24, 36));
+    text(g.sw / 2 - w / 2, TOP_BAR_H + 50, g.toast_msg, 24, rl.YELLOW);
+}
+
+ctrl_down :: () -> bool { return rl.IsKeyDown(.KEY_LEFT_CONTROL) || rl.IsKeyDown(.KEY_RIGHT_CONTROL); }
 
 CUTOUT_FS :: #string GLSL
 #version 330

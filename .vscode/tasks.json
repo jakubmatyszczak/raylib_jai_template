@@ -1,0 +1,43 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build",
+            "type": "process",
+            "command": "C:/jai/bin/jai.exe",
+            "args": ["build.jai"],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": {
+                "owner": "jai",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.*\\.jai):(\\d+),(\\d+): (Error|Warning): (.*)$",
+                    "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                }
+            }
+        },
+        {
+            "label": "build release",
+            "type": "process",
+            "command": "C:/jai/bin/jai.exe",
+            "args": ["build.jai", "-", "release"],
+            "group": "build",
+            "problemMatcher": {
+                "owner": "jai",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(.*\\.jai):(\\d+),(\\d+): (Error|Warning): (.*)$",
+                    "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                }
+            }
+        },
+        {
+            "label": "run",
+            "type": "process",
+            "command": "${workspaceFolder}/a.out.exe",
+            "dependsOn": "build",
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": []
+        }
+    ]
+}

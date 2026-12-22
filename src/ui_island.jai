@@ -80,7 +80,7 @@ camera_input :: ()
     fwd   := Vector3.{-sin(g.cam_yaw), 0, -cos(g.cam_yaw)};
     right := Vector3.{cos(g.cam_yaw), 0, -sin(g.cam_yaw)};
     t := g.cam_target;
-    pan := 0.012 * g.cam_dist;
+    pan := ifx ctrl_down() then 0.0 else 0.012 * g.cam_dist;  // Ctrl+key are hotkeys, not panning
     if rl.IsKeyDown(.KEY_W) || rl.IsKeyDown(.KEY_UP)    t = t + fwd * pan;
     if rl.IsKeyDown(.KEY_S) || rl.IsKeyDown(.KEY_DOWN)  t = t - fwd * pan;
     if rl.IsKeyDown(.KEY_A) || rl.IsKeyDown(.KEY_LEFT)  t = t - right * pan;

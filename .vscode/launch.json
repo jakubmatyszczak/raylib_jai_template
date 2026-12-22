@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug game",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/a.out.exe",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "build",
+            "console": "internalConsole"
+        },
+    ]
+}

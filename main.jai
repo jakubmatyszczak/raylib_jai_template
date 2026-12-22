@@ -10,6 +10,7 @@ rl :: #import "raylib";
 #load "src/global.jai";
 #load "src/ui_island.jai";
 #load "src/ui_screens.jai";
+#load "src/save.jai";
 
 main :: ()
 {
@@ -21,6 +22,7 @@ main :: ()
     g.cutout = rl.LoadShaderFromMemory(null, CUTOUT_FS);
     bld_defs_init();
     g.seed = new_seed();
+    if load_game() toast("Save loaded (Ctrl+R deletes it)");
 
     while !rl.WindowShouldClose()
     {
@@ -29,6 +31,19 @@ main :: ()
         g.mouse = rl.GetMousePosition();
         g.clicked = rl.IsMouseButtonPressed(.LEFT);
         g.over_ui = false;
+
+        if ctrl_down() && rl.IsKeyPressed(.KEY_S)
+        {
+            if run.phase == .TITLE || run.phase == .END toast("Nothing to save");
+            else toast(ifx save_game() then "Game saved" else "Save failed");
+        }
+        if ctrl_down() && rl.IsKeyPressed(.KEY_R)
+        {
+            delete_save();
+            g.seed = new_seed();
+            run.phase = .TITLE;
+            toast("Save deleted");
+        }
 
         if rl.IsKeyPressed(.KEY_SPACE) g.paused = !g.paused;
         if rl.IsKeyPressed(.KEY_TAB) g.speed = ifx g.speed >= 4 then 1 else g.speed * 2;
@@ -53,6 +68,7 @@ main :: ()
             case .SAILING; travel_screen();
             case .END;     end_screen();
         }
+        draw_toast();
         rl.EndDrawing();
         reset_temporary_storage();
     }
