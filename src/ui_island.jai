@@ -600,6 +600,13 @@ tile_quad_corners :: (i: int, y: float, col: rl.Color, a00: float, a10: float, a
     rl.rlEnd();
 }
 
+// How much of the storm is over world row z right now (0..1): exact front position, 2-row soft edges, eased fade.
+storm_presence :: (z: float) -> float
+{
+    if !isl.storm_on return 0;
+    return clamp((STORM_WAVE_ROWS / 2.0 - abs(z - storm_front())) / 2.0, 0.0, 1.0) * g.storm_dark;
+}
+
 // Ground tints that blend across tile edges: storm band shadow (slides with the front) and red wind damage (F2).
 draw_smooth_overlays :: ()
 {
@@ -624,13 +631,8 @@ draw_smooth_overlays :: ()
         }
     }
 
-    // Storm band shadow per corner row, from the exact front position, with 2-row soft edges
-    front, half := storm_front(), STORM_WAVE_ROWS / 2.0;
-    SH :: (z: int) -> float #expand
-    {
-        if !isl.storm_on return 0;
-        return clamp((`half - abs(cast(float) z - `front)) / 2.0, 0.0, 1.0) * 0.43 * g.storm_dark;
-    }
+    // Storm band shadow per corner row
+    SH :: (z: int) -> float { return storm_presence(cast(float) z) * 0.43; }
 
     for i: 0..N-1
     {
@@ -736,7 +738,15 @@ draw_world :: ()
                 oa, orad := hash(i + 7) * TAU, sqrt(hash(i + 13)) * 0.2;
                 ox, oz := cos(oa) * orad, sin(oa) * orad;
                 leaf := ifx isl.chop[i] then rl.Color.{185, 120, 45, 255} else shade(.{40, 110, 50, 255}, 0.8 + 0.35 * hash(i + 3));
-                s := bump[i] * 0.07;  // canopy sways on a hit, top more than bottom
+                // Wind sway: leans downwind (+Z) and shakes, harder and faster in stronger wind, with slow gusts.
+                // Faint idle breeze outside storms. Axe hits add their jolt on top. Top moves more than the middle.
+                w := clamp(isl.intensity[i] * storm_presence(cz) / TIER2, 0.0, 1.5);
+                ph := hash(i + 21) * TAU;
+                fq := 1.2 + 3.5 * w;
+                amp := 0.012 + 0.1 * w;
+                gust := 0.6 + 0.4 * sin(time * 0.7 + ph * 0.5);
+                sway := Vector2.{amp * 0.35 * sin(time * fq * 1.37 + ph * 2), amp * (0.6 * w * gust + sin(time * fq + ph))};
+                s := bump[i] * 0.07 + sway;
                 box(cx + ox, 0, cz + oz, 0.16, h * 0.4, 0.16, .{95, 65, 40, 255});
                 box(cx + ox + s.x, h * 0.35, cz + oz + s.y, 0.75, h * 0.45, 0.75, leaf);
                 box(cx + ox + s.x * 1.6, h * 0.8, cz + oz + s.y * 1.6, 0.45, h * 0.2, 0.45, shade(leaf, 1.1));
