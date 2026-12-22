@@ -16,7 +16,8 @@ title_screen :: ()
 end_screen :: ()
 {
     cx := g.sw / 2 - 250;
-    text(cx, 200, ifx run.won then "YOU SURVIVED THE STORM SEASON" else "YOUR CREW IS GONE", 40, ifx run.won then rl.GREEN else rl.RED);
+    title := ifx run.won then "YOU SURVIVED THE STORM SEASON" else ifx run.stranded then "THE STORM WRECKED YOUR BOAT" else "YOUR CREW IS GONE";
+    text(cx, 200, title, 40, ifx run.won then rl.GREEN else rl.RED);
     text(cx, 280, tprint("Months survived: %", f1(cast(float)(run.hours / (HOURS_PER_DAY * DAYS_PER_MONTH)))), 24);
     text(cx, 315, tprint("Islands settled: %", run.islands), 24);
     text(cx, 350, tprint("Telemetry written to %", TELEMETRY_FILE), 20, COL_DIM);

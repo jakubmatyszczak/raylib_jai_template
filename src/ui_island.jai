@@ -43,6 +43,7 @@ island_screen :: ()
         g.last_island = run.islands;
         g.selected = -1;
         g.sel_tile = -1;
+        g.sel_deck = -1;
         g.tool = -1;
         g.cam_target = .{MAP_SIZE / 2.0, 0, MAP_SIZE - 6.0};
         g.cam_yaw, g.cam_pitch, g.cam_dist = 0, 0.9, 24;
@@ -51,6 +52,7 @@ island_screen :: ()
 
     camera_input();
     debug_input();
+    g.deck_hover = deck_slot_at_mouse();
 
     rl.ClearBackground(ifx isl.storm_on then COL_SKY_STORM else COL_SKY);
     rl.BeginMode3D(g.cam);
@@ -58,12 +60,14 @@ island_screen :: ()
     rl.EndMode3D();
 
     draw_tile_tip();
+    draw_deck_tip();
     draw_top_bar();
     draw_build_bar();
     if g.selected >= 0 draw_info_panel(*isl.buildings[g.selected]);
     if isl.forced
     {
         msg := tprint("STORM REACHED THE DOCK - auto departure in % h", cast(int) max(0.0, isl.grace));
+        if boat_wrecked() msg = tprint("% - BOAT WRECKED: repair it or the crew is stranded", msg);
         text(g.sw / 2 - 260, TOP_BAR_H + 10, msg, 24, rl.RED);
     }
     help := "WASD/RMB pan, Q/E or MMB rotate, wheel zoom, Space pause, Tab speed, Esc cancel | F1 storm F2 shelter F3 paths F4 +res F5 +1 day F6 fog";
@@ -103,7 +107,7 @@ camera_input :: ()
     if wheel != 0 g.cam_dist = clamp(g.cam_dist * (1 - wheel * 0.1), 6.0, 90.0);
 
     t.x = clamp(t.x, 0.0, cast(float) MAP_SIZE);
-    t.z = clamp(t.z, 0.0, cast(float) MAP_SIZE);
+    t.z = clamp(t.z, 0.0, cast(float)(MAP_SIZE + 2 + deck_length()));  // reach the whole boat
     g.cam_target = t;
 
     cp := cos(g.cam_pitch);
@@ -113,7 +117,7 @@ camera_input :: ()
     g.cam.fovy = 45;
     g.cam.projection = xx rl.CameraProjection.PERSPECTIVE;
 
-    if rl.IsKeyPressed(.KEY_ESCAPE) { g.tool = -1; g.selected = -1; g.sel_tile = -1; }
+    if rl.IsKeyPressed(.KEY_ESCAPE) { g.tool = -1; g.selected = -1; g.sel_tile = -1; g.sel_deck = -1; }
 }
 
 debug_input :: ()
@@ -144,9 +148,105 @@ mouse_tile :: () -> int, int
     return cast(int) floor(p.x), cast(int) floor(p.z);
 }
 
+// ---------- Ship deck ----------
+// The boat lies alongside the pier, east of the dock; deck rows run out to sea (+Z), columns across (+X).
+
+DECK_Y :: 0.07;  // deck surface height
+
+// World x, z of the deck corner (row 0, col 0).
+deck_origin :: () -> float, float
+{
+    d := *isl.buildings[0];  // building 0 is the dock
+    return cast(float) d.x + 1.2, cast(float) d.y + 1.3;
+}
+
+deck_slot_at_mouse :: () -> int
+{
+    ray := rl.GetMouseRay(g.mouse, g.cam);
+    if ray.direction.y > -0.01 return -1;
+    p := ray.position + ray.direction * ((DECK_Y - ray.position.y) / ray.direction.y);
+    x0, z0 := deck_origin();
+    c := cast(int) floor((p.x - x0) / DECK_TILE);
+    r := cast(int) floor((p.z - z0) / DECK_TILE);
+    if c < 0 || c >= DECK_WIDTH || r < 0 || r >= deck_length() return -1;
+    return r * DECK_WIDTH + c;
+}
+
+// World center of a deck slot.
+deck_slot_pos :: (s: int) -> float, float
+{
+    x0, z0 := deck_origin();
+    return x0 + (cast(float)(s % DECK_WIDTH) + 0.5) * DECK_TILE, z0 + (cast(float)(s / DECK_WIDTH) + 0.5) * DECK_TILE;
+}
+
+draw_ship :: ()
+{
+    HULL :: rl.Color.{105, 70, 40, 255};
+    PLANK :: rl.Color.{175, 135, 90, 255};
+    x0, z0 := deck_origin();
+    W, L := DECK_WIDTH * DECK_TILE, cast(float) deck_length() * DECK_TILE;
+    hx := x0 + W / 2;
+    wrecked := boat_wrecked();
+    sink := ifx wrecked then -0.2 else 0.0;  // wreck sits low in the water, mast gone
+
+    // Hull (top flush with the deck boards), tapering bow at the seaward end, low rails along the sides
+    box(hx, -0.4 + sink, z0 + L / 2, W + 0.3, 0.45, L + 0.3, HULL);
+    box(hx, -0.4 + sink, z0 + L + 0.5, W * 0.65, 0.45, 0.7, HULL);
+    box(hx, -0.4 + sink, z0 + L + 1.0, W * 0.3, 0.45, 0.4, HULL);
+    box(x0 - 0.1, 0.05 + sink, z0 + L / 2, 0.1, 0.12, L + 0.3, shade(HULL, 0.8));
+    box(x0 + W + 0.1, 0.05 + sink, z0 + L / 2, 0.1, 0.12, L + 0.3, shade(HULL, 0.8));
+
+    if boat_hp() < BOAT_HP  // health bar over the boat, like buildings
+    {
+        f := boat_hp() / BOAT_HP;
+        box(hx, 1.4, z0 + L / 2, 1.6, 0.08, 0.08, .{90, 20, 20, 255});
+        if f > 0 box(hx - 0.8 + 0.8 * f, 1.4, z0 + L / 2, 1.6 * f, 0.09, 0.09, .{80, 220, 80, 255});
+    }
+    if wrecked return;
+
+    // Deck slots: plank tiles with hull showing through the gaps as grid lines
+    for s: 0..deck_length() * DECK_WIDTH - 1
+    {
+        sx, sz := deck_slot_pos(s);
+        col := shade(PLANK, ifx (s / DECK_WIDTH + s % DECK_WIDTH) % 2 then 0.9 else 1.0);
+        if s == g.deck_hover col = shade(col, 1.2);
+        box(sx, 0.05, sz, DECK_TILE * 0.94, DECK_Y - 0.05, DECK_TILE * 0.94, col);
+    }
+    if g.sel_deck >= 0
+    {
+        sx, sz := deck_slot_pos(g.sel_deck);
+        rl.DrawCubeWires(.{sx, DECK_Y + 0.05, sz}, DECK_TILE, 0.1, DECK_TILE, rl.YELLOW);
+    }
+
+    // Mast and sail on the bow (sail grows with the Sails upgrade)
+    mz := z0 + L + 0.45;
+    box(hx, 0.05, mz, 0.08, 2.2, 0.08, .{90, 60, 35, 255});
+    sw := (0.8 + 0.15 * run.upgrade_level[4]) * W / 2;
+    box(hx, 0.7, mz, sw, 1.3, 0.04, .{238, 232, 215, 255});
+}
+
+draw_deck_tip :: ()
+{
+    s := g.sel_deck;
+    if s < 0 return;
+    if s >= deck_length() * DECK_WIDTH { g.sel_deck = -1; return; }
+    sx, sz := deck_slot_pos(s);
+    p := rl.GetWorldToScreen(.{sx + DECK_TILE / 2, DECK_Y, sz - DECK_TILE / 2}, g.cam);
+    r := rect(p.x + 6, p.y, 230, 76);
+    panel(r);
+    text(r.x + 8, r.y + 6, tprint("Deck slot row % col %", s / DECK_WIDTH + 1, s % DECK_WIDTH + 1), 18, rl.YELLOW);
+    text(r.x + 8, r.y + 28, "Empty", 18);
+    text(r.x + 8, r.y + 50, tprint("Deck % x % (max % long)", deck_length(), DECK_WIDTH, DECK_MAX_LENGTH), 16, COL_DIM);
+}
+
 world_click :: ()
 {
     if g.over_ui return;
+    if g.deck_hover >= 0  // deck takes the click; no map tiles under the boat anyway
+    {
+        if g.clicked && g.tool < 0 { g.sel_deck = g.deck_hover; g.selected = -1; g.sel_tile = -1; }
+        return;
+    }
     x, y := mouse_tile();
     if !in_map(x, y) return;
     if g.tool == TOOL_CHOP
@@ -164,6 +264,7 @@ world_click :: ()
     }
     if g.clicked
     {
+        g.sel_deck = -1;
         g.selected = isl.bld[ti(x, y)];
         g.sel_tile = ifx g.selected < 0 && visible(ti(x, y)) then ti(x, y) else -1;
     }
@@ -570,13 +671,7 @@ draw_building :: (b: *Building, bi: int)
         case .DOCK;
             // Pier into the sea, boat alongside. Hull grows with Hull upgrades, sail with Sails.
             box(cx, -0.08, cast(float) b.y + 1.3, 0.8, 0.14, 2.6, .{170, 150, 120, 255});
-            L := 2.2 + 0.4 * run.upgrade_level[0];
-            bx, bz := cx + 1.0, cast(float) b.y + 1.15 + L / 2;
-            box(bx, -0.4, bz, 0.8, 0.45, L, .{105, 70, 40, 255});
-            box(bx, 0.05, bz, 0.62, 0.04, L - 0.3, .{175, 135, 90, 255});
-            box(bx, 0.05, bz, 0.07, 1.9, 0.07, .{90, 60, 35, 255});
-            sw := 0.8 + 0.15 * run.upgrade_level[4];
-            box(bx, 0.6, bz, sw, 1.1, 0.04, .{238, 232, 215, 255});
+            draw_ship();
             draw_pile(cx - 0.22, 0.06, cz - 0.3, b.stock, 10, 12);
             pile = false;
         case .STOREHOUSE;
@@ -748,15 +843,22 @@ draw_dock_panel :: (x: float, y_start: float)
     y := y_start + 10;
     text(x, y, "Boat", 20, rl.YELLOW); y += 26;
     text(x, y, tprint("Capacity % units, crew slot %", boat_capacity(), crew_slot()), 16); y += 20;
-    text(x, y, tprint("% goods/unit, lab %, sail x%", goods_per_unit(), f1(mod(.LAB_RATE)), f1(mod(.SAIL_MULT))), 16); y += 28;
+    text(x, y, tprint("% goods/unit, lab %, sail x%", goods_per_unit(), f1(mod(.LAB_RATE)), f1(mod(.SAIL_MULT))), 16); y += 20;
+    text(x, y, tprint("Deck % x % (max % long)", deck_length(), DECK_WIDTH, DECK_MAX_LENGTH), 16); y += 28;
     for u: 0..UPGRADES.count-1
     {
         cost := upgrade_cost(u);
-        if button(rect(x, y, PANEL_W - 20, 26), tprint("% (lvl %)", UPGRADES[u].name, run.upgrade_level[u]), can_afford(cost), size = 16) cmd_buy_upgrade(u);
+        maxed := upgrade_maxed(u);
+        label := ifx maxed then tprint("% (max)", UPGRADES[u].name) else tprint("% (lvl %)", UPGRADES[u].name, run.upgrade_level[u]);
+        if button(rect(x, y, PANEL_W - 20, 26), label, can_afford(cost) && !maxed, size = 16) cmd_buy_upgrade(u);
         y += 28;
         text(x + 8, y, tprint("Cost:%", stock_text(cost)), 14, COL_DIM);
         y += 20;
     }
     y += 10;
-    if button(rect(x, y, PANEL_W - 20, 36), "DEPART", size = 22) begin_departure();
+    if boat_wrecked() text(x, y, "Boat WRECKED - repair it to depart", 18, rl.RED);
+    else text(x, y, tprint("Boat hull: %/%  (safe up to storm tier %)", cast(int) boat_hp(), cast(int) BOAT_HP, BOAT_SAFE_TIER), 16,
+              ifx boat_hp() < BOAT_HP then rl.ORANGE else rl.RAYWHITE);
+    y += 26;
+    if button(rect(x, y, PANEL_W - 20, 36), "DEPART", !boat_wrecked(), size = 22) begin_departure();
 }

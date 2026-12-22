@@ -19,6 +19,8 @@ Globals :: struct
     chop_on: bool;              // chop tool drag sets marks to this value
     selected := -1;             // selected building index
     sel_tile := -1;             // clicked resource tile (tooltip)
+    sel_deck := -1;             // selected ship deck slot (row * DECK_WIDTH + col)
+    deck_hover := -1;           // deck slot under the mouse this frame
     last_island: int;           // to reset camera on new island
     show_storm: bool;
     show_shelter: bool;

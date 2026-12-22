@@ -62,6 +62,21 @@ CREW_SLOT_SIZE   :: 3;
 GOODS_PER_UNIT   :: 5;
 LAB_RATE         :: 1.0;   // research per crew per day
 
+// Boat vs storm: unharmed up to BOAT_SAFE_TIER; one full wave pass above it wrecks the boat.
+// Wrecked boat blocks departure until repaired (haulers bring the cost, then builders work the hours).
+BOAT_HP           :: 100.0;
+BOAT_SAFE_TIER    :: 1;
+BOAT_REPAIR_WOOD  :: 25;
+BOAT_REPAIR_HOURS :: 6.0;
+
+// Ship deck: grid of build slots, DECK_WIDTH across the beam, length along the boat.
+// Each hull upgrade level adds DECK_LENGTH_STEP rows (3x3 -> 4x3 -> 5x3 ...).
+DECK_WIDTH        :: 3;
+DECK_START_LENGTH :: 3;
+DECK_LENGTH_STEP  :: 1;
+DECK_MAX_LENGTH   :: 10;
+DECK_TILE         :: 1.0;  // world size of one deck tile
+
 // Travel
 POOL_SIZE        :: 6;
 ROUTE_MIN_LAYERS :: 3;
@@ -212,7 +227,7 @@ Upgrade :: struct
     mul: float = 1;
 }
 UPGRADES :: Upgrade.[
-    .{"Hull +10 cap",      .[10, 0, 0, 5, 0, 2], .BOAT_CAPACITY,  10, 1},
+    .{"Lengthen hull",     .[10, 0, 0, 5, 0, 2], .BOAT_CAPACITY,  10, 1},  // also +1 deck row, see deck_length()
     .{"Quarters -1 slot",  .[ 0, 0, 0, 5, 2, 2], .CREW_SLOT,      -1, 1},
     .{"Hold +2 goods/unit",.[ 0, 5, 0, 5, 0, 2], .GOODS_PER_UNIT,  2, 1},
     .{"Lab +0.5 rate",     .[ 0, 0, 0, 0, 3, 2], .LAB_RATE,      0.5, 1},

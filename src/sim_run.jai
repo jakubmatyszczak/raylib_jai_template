@@ -45,6 +45,7 @@ Run :: struct
     leg_left: float;
     islands: int;
     won: bool;
+    stranded: bool;          // lost because the boat was wrecked when forced to leave
     log: string;             // telemetry csv
 }
 
@@ -105,6 +106,7 @@ run_tick :: ()
     check_end(isl.workers.count);
     if run.phase == .ISLAND && isl.forced && isl.grace <= 0
     {
+        if boat_wrecked() { run.won = false; run.stranded = true; run.phase = .END; return; }
         begin_departure();
         confirm_loadout();
     }
@@ -133,10 +135,19 @@ can_afford :: (cost: Stock) -> bool
     return true;
 }
 
+HULL_UPGRADE :: 0;  // index in UPGRADES that lengthens the deck
+
+deck_length :: () -> int
+{
+    return min(DECK_MAX_LENGTH, DECK_START_LENGTH + DECK_LENGTH_STEP * run.upgrade_level[HULL_UPGRADE]);
+}
+
+upgrade_maxed :: (u: int) -> bool { return u == HULL_UPGRADE && deck_length() >= DECK_MAX_LENGTH; }
+
 cmd_buy_upgrade :: (u: int)
 {
     cost := upgrade_cost(u);
-    if !can_afford(cost) return;
+    if upgrade_maxed(u) || !can_afford(cost) return;
     for cost storage_take(cast(Res) it_index, it);
     apply_mod(UPGRADES[u].mod, UPGRADES[u].add, UPGRADES[u].mul);
     run.upgrade_level[u] += 1;

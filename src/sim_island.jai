@@ -301,6 +301,7 @@ storm_hit :: ()
     for * b, bi: isl.buildings
     {
         if !b.alive || !b.built || !in_wave(b.y) continue;
+        if b.kind == .DOCK { boat_storm(b, hours_under_wave); continue; }
         i := ti(b.x, b.y);
         if b.kind == .FARM && crop_mult(isl.tier[i]) == 0 b.progress = 0;
         if bdef(b).max_hp <= 0 continue;
@@ -314,6 +315,23 @@ storm_hit :: ()
         }
     }
 }
+
+// The boat lives on the dock building: dock.hp is the boat's hp (the dock itself is indestructible),
+// and the dock's repair fields drive the usual haul + build repair jobs.
+boat_storm :: (dock: *Building, hours_under_wave: float)
+{
+    if dock.hp <= 0 || storm_tier(ti(dock.x, dock.y)) <= BOAT_SAFE_TIER return;
+    dock.hp = max(0.0, dock.hp - BOAT_HP * 1.1 / hours_under_wave / TICKS_PER_HOUR);  // a full pass wrecks it
+    if !dock.repairing && dock.hp < BOAT_HP * REPAIR_AT
+    {
+        dock.repairing = true;
+        dock.need = res(wood=BOAT_REPAIR_WOOD);
+        dock.work_left = BOAT_REPAIR_HOURS;
+    }
+}
+
+boat_hp :: () -> float { return isl.buildings[0].hp; }  // building 0 is the dock
+boat_wrecked :: () -> bool { return boat_hp() <= 0; }
 
 refused :: (i: int) -> bool
 {
@@ -442,7 +460,7 @@ finish_building :: (b: *Building)
 {
     b.built = true;
     b.repairing = false;
-    b.hp = bdef(b).max_hp;
+    b.hp = ifx b.kind == .DOCK then BOAT_HP else bdef(b).max_hp;
     b.work_left = 0;
 }
 
@@ -689,7 +707,9 @@ deliver :: (w: *Worker, b: *Building)
         b.need[r] -= put;
         w.carry -= put;
     }
-    else if bdef(b).role == .STORAGE { b.stock[r] += w.carry; w.carry = 0; }
+    // A built building under repair still accepts its normal goods (the dock keeps storing while the boat is fixed)
+    if !b.built || w.carry == 0 return;
+    if bdef(b).role == .STORAGE { b.stock[r] += w.carry; w.carry = 0; }
     else if bdef(b).role == .PROCESS && bdef(b).input[r] > 0 { b.input[r] += w.carry; w.carry = 0; }
 }
 
