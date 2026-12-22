@@ -4,3 +4,4 @@ game
 *.pdb
 a.out
 
+telemetry.csv
