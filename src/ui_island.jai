@@ -313,17 +313,20 @@ draw_dust :: (time: float)
 
         x0, z0 := cast(float)(i % MAP_SIZE), cast(float)(i / MAP_SIZE);
         n := clamp(cast(int)(v * 8) + 4, 4, 12);  // stronger wind, more puffs
+        w := clamp(v / TIER2, 0.0, 1.5);          // wind scale: ~0.1 at the threshold, 1 at tier 2
+        speed_k := 0.5 + w;                       // stronger wind: faster puffs...
+        size_k  := 0.6 + 0.8 * w;                 // ...and bigger ones
         for k: 0..n-1
         {
             s := i * 32 + k;
-            p := time * DUST_SPEED / (1.2 + hash(s + 3)) + hash(s);  // each puff loops with its own period and phase
+            p := time * DUST_SPEED * speed_k / (1.2 + hash(s + 3)) + hash(s);  // each puff loops with its own period and phase
             cycle := floor(p);
             f := p - cycle;                              // 0..1 through the puff's life
             seed := s + cast(int) cycle * 131;           // new spot every loop
             px := x0 + hash(seed + 5);
-            pz := z0 + hash(seed + 9) + f * (0.4 + 0.3 * v);       // blown downwind (+Z)
-            py := 0.02 + sin(f * PI) * (0.15 + 0.1 * v);           // lifts, then settles
-            sz := 0.08 + 0.14 * f;                                 // spreads as it goes
+            pz := z0 + hash(seed + 9) + f * (0.3 + 0.6 * w);       // blown downwind (+Z), farther in strong wind
+            py := 0.02 + sin(f * PI) * (0.15 + 0.1 * w);           // lifts, then settles
+            sz := (0.08 + 0.14 * f) * size_k;                      // spreads as it goes
             a := (1 - f) * min(1.0, f * 6) * (0.6 + 0.4 * min(1.0, v)) * 230 * g.storm_dark;
             if a >= 2 box(px, py, pz, sz, sz * 0.7, sz, .{230, 215, 180, cast(u8) a});
         }
