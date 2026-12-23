@@ -46,7 +46,7 @@ Job :: struct
 Worker :: struct
 {
     tile: int;
-    path: [..]int;
+    path: [..]int;  @NoSave  // jobs restart after loading
     path_i: int;
     move: float;    // 0..1 progress toward path[path_i]
     job: Job;
@@ -59,9 +59,9 @@ Worker :: struct
     slow: float;    // hours left of the storm slowdown
     slow_acc: float;
     // Presentation only: the crowd of sprites drawn for this worker
-    crowd: [CROWD] Dude;
-    crowd_center: Vector2;
-    crowd_init: bool;
+    crowd: [CROWD] Dude;  @NoSave
+    crowd_center: Vector2;  @NoSave
+    crowd_init: bool;  @NoSave
 }
 
 CROWD :: 10;
@@ -80,11 +80,11 @@ Island :: struct
     tiles: [N]Tile;
     amount: [N]int;       // resource left on tile
     chop: [N]bool;        // trees marked for cutting (shared by all woodcutters)
-    bld: [N]int;          // building index or -1
+    bld: [N]int;          @NoSave // building index or -1 (rebuilt from buildings on load)
     seen: [N]bool;        // fog of war: within 1 tile of a revealed tile
-    intensity: [N]float;  // strength the next/current storm has on each tile
-    shelter: [N]float;    // storm tiers cut on this tile by everything upwind (wind_cut)
-    tier: [N]int;         // forecast tier; only has effect while storm_on
+    intensity: [N]float;  @NoSave // strength the next/current storm has on each tile (storm_update)
+    shelter: [N]float;    @NoSave // storm tiers cut on this tile by everything upwind (wind_cut)
+    tier: [N]int;         @NoSave // forecast tier; only has effect while storm_on
     sapling: [N]float;    // hours a sapling has grown on this tile, 0 = none (buildable; becomes a tree at SAPLING_GROW_HOURS)
     storm_on: bool;
     storm_timer: float;   // hours until next storm, or hours left of current one
@@ -98,9 +98,9 @@ Island :: struct
     grace: float;         // hours left before auto departure
     food_curve: [..]int;
     peak_pop: int;
-    dist: [N]int;         // BFS scratch
-    prev: [N]int;
-    queue: [N]int;
+    dist: [N]int;         @NoSave // BFS scratch
+    prev: [N]int;         @NoSave
+    queue: [N]int;        @NoSave
 }
 
 isl: Island;

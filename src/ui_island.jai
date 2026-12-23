@@ -1025,7 +1025,11 @@ draw_world :: ()
             src := rl.Rectangle.{0, 0, ifx d.face_left then -tw else tw, th};  // negative width flips horizontally
             tint := ifx w.hunger > 0 then rl.Color.{255, 110, 110, 255} else ifx w.slow > 0 then rl.Color.{255, 225, 60, 255} else rl.Color.{d.tint, d.tint, d.tint, 255};  // red hungry, yellow worn out by storm
             rl.DrawBillboardRec(g.cam, g.dude_tex, src, .{d.pos.x, y + DUDE_H / 2, d.pos.y}, .{DUDE_H * tw / th, DUDE_H}, tint);
-            if w.carry > 0 && di % 3 == 0 box(d.pos.x, y + DUDE_H, d.pos.y, 0.1, 0.08, 0.1, RES_COLORS[w.carry_res]);
+            if w.carry > 0  // every carrier holds a cube on the head, in the resource colour
+            {
+                rl.rlSetTexture(rl.rlGetTextureIdDefault());  // plain white: the batch still has the sprite texture bound
+                box(d.pos.x, y + DUDE_H, d.pos.y, 0.07, 0.06, 0.07, RES_COLORS[w.carry_res]);
+            }
         }
     }
     rl.EndShaderMode();
@@ -1135,6 +1139,12 @@ draw_building :: (b: *Building, bi: int)
         box(cx, 0, cz, 0.9, 0.04, 0.9, .{150, 130, 100, 255});
         if p > 0 box(cx, 0.04, cz, 0.6, 0.6 * p, 0.6, col);
         if b.kind != .ROAD rl.DrawCubeWires(.{cx, 0.35, cz}, 0.7, 0.7, 0.7, .{215, 185, 120, 255});
+        if !b.built && !b.demolishing  // materials delivered so far, piled at the front corner (1 cube per 5)
+        {
+            delivered: Stock;
+            for d.cost delivered[it_index] = it - b.need[it_index];
+            draw_pile(cx - 0.4, 0.04, cz + 0.33, delivered, 5, 12);
+        }
         return;
     }
 
