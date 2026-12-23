@@ -32,28 +32,50 @@ STORM_BASE_START :: 0.8;
 STORM_BASE_PER_MONTH :: 0.05;
 STORM_GROWTH_PER_DAY :: 0.03;
 STORM_MIN_FALLOFF:: 0.3;
-STORM_GAP_MIN_DAYS :: 3.0;  // calm days between storms (random in range)
-STORM_GAP_MAX_DAYS :: 7.0;
-STORM_HOURS      :: 8;      // time for the wave to cross the island north to south
-STORM_WAVE_ROWS  :: 12;     // wave depth in tiles
-TREE_SHIELD      :: 0.08;
-SHELTER_WINDOW_K :: 6;
+// Hot-reloaded from params.txt (see params.jai): these are the defaults written when the file is missing.
+STORM_GAP_MIN_DAYS := 3.0;  // calm days between storms (random in range)
+STORM_GAP_MAX_DAYS := 7.0;
+STORM_APPROACH_HOURS := 8.0; // hours for the storm head to sweep the island north to south (tail leaves at the same speed)
+STORM_ENGULF_HOURS   := 4.0; // hours the whole island stays engulfed between head and tail
+// Wind shelter resistances in storm tiers (params.txt), see wind_cut
+TREE_RESIST      := 0.25;
+ROCK_RESIST      := 0.25;
+SMALL_RESIST     := 0.25;  // house, woodcutter, quarry, forager, farm
+BIG_RESIST       := 0.5;   // dock, storehouse, sawmill, workshop, shipwright
+CAMP_RESIST      := 0.1;
+CALM_WIND        := 0.1;   // wind below this share of tier 1 is harmless
 TIER1            :: 1.0;
 TIER2            :: 1.6;
 TIER3            :: 2.5;
-CROP_T1_MULT     :: 0.5;
-CROP_HARDY_MULT  :: 0.3;   // yield at tier 2 with Hardy crops
-STORM_DMG        :: 200.0;  // hp lost per wave pass at intensity 1 (scales with tile intensity)
+CROP_T1_MULT     := 0.5;   // field growth speed at storm tier 1 (params.txt)
+CROP_HARDY_MULT  := 0.3;   // field growth speed at tier 2 with Hardy crops (params.txt)
+STORM_DMG        :: 1000.0;  // hp lost per wave pass at intensity 1 (scales with tile intensity)
 REPAIR_AT        :: 0.6;   // repair when hp below this fraction
 REPAIR_HOURS     :: 2.0;
 DEPART_GRACE_HOURS :: 24.0;
 
+// Regrowth after each storm (params.txt)
+SAPLING_CHANCE     := 0.03;  // chance an empty ground tile sprouts a sapling when a storm ends
+FERTILE_CHANCE     := 0.01;  // chance an empty ground tile turns fertile when a storm ends
+SAPLING_GROW_HOURS := 72.0;  // hours for a sapling to become a tree
+
+// Workers in storms (params.txt)
+STORM_HIDE_LEAD_HOURS := 2.0;  // workers head home when the storm is this close to them; out again when it ends
+STORM_EXPOSE_HOURS    := 1.0;  // hours caught in the storm before a worker is worn out
+STORM_SLOW_HOURS      := 48.0; // how long a worn-out worker stays slowed
+STORM_SLOW_SPEED      := 0.5;  // speed of a worn-out worker (walking and working)
+
 // Production
-FARM_GROW_HOURS  :: 12.0;
-FARM_YIELD       :: 6;
+// Farm / field timing and yields are hot-reloaded from params.txt; these are the defaults.
+FARM_GROW_HOURS  := 12.0;  // a sown field ripens after this many hours (slower in storm)
+FIELD_YIELD      := 4.0;   // food per harvest on plain ground (whole units)
+FIELD_FERTILE_YIELD := 6.0; // ...and on fertile soil
+FIELD_WORK_HOURS := 1.0;  // farmer time to sow or harvest one field
+FARM_RADIUS      :: 1;     // a farm tends fields within this many tiles (1 = the 3x3 around it)
 PRODUCE_LIMIT    :: 20;   // default stock limit for industry outputs
 PRODUCE_LIMIT_STEP :: 5;
 DEMOLISH_REFUND  :: 0.6;  // share of build cost returned when demolishing a finished building
+RUBBLE_SALVAGE   :: 10;   // percent of build cost left in the rubble of a building the storm destroys (rounded down)
 
 // Boat
 BOAT_CAPACITY    :: 40;
@@ -128,14 +150,34 @@ mod_defaults :: (m: *[MOD_COUNT]float)
 }
 
 // Buildings
-Bld :: enum s32 { DOCK; STOREHOUSE; HOUSE; ROAD; WOODCUTTER; QUARRY; FORAGER; FARM; SAWMILL; WORKSHOP; SHIPWRIGHT; WINDBREAK; CAMP; WALL; RAMPART; }
-BLD_COUNT :: 15;
+Bld :: enum s32 { DOCK; STOREHOUSE; HOUSE; ROAD; WOODCUTTER; QUARRY; FORAGER; FARM; SAWMILL; WORKSHOP; SHIPWRIGHT; WINDBREAK; CAMP; WALL; RAMPART; FIELD; RUBBLE; }
+BLD_COUNT :: 17;
 
-// Wall-class buildings (wall_tier > 0): block walking, and cut the storm tier on the tiles behind them (south):
-// a tier T wall lowers the 1st tile behind by T tiers, the 2nd by T-1, ... down to 1.
-// Overlapping cover doesn't add up: the strongest wins. A tile cut below tier 1 gets no wind at all.
-// A wall takes no storm damage from storms up to its own tier. Placing a higher tier on a wall upgrades it in place.
+// Wall-class buildings (wall_tier > 0): block walking, and shelter the tiles behind them (south) like any structure
+// (see wind_cut): a tier T wall cuts T tiers on the 1st tile behind, then T/2, T/4, T/8.
+// Walls take storm damage like any building, but have WALL_HP_MARGIN x the hp a full pass at the top of their tier
+// takes, so they survive storms up to their tier and then need repairs. Placing a higher tier on a wall upgrades it in place.
 WALL_MAX_TIER :: 3;
+WALL_HP_MARGIN := 1.33;  // wall hp = this x the damage of the strongest storm of its own tier: survives, but needs repairs
+
+// Build menu: categories in the order the player should tackle them, and buildings within each in suggested build order.
+Cat :: enum s32 { ROADS; RESOURCES; SHELTER; INDUSTRY; }
+CAT_NAMES :: string.["Roads", "Resources", "Shelter", "Industry"];
+BUILD_MENU :: Bld.[
+    .ROAD, .STOREHOUSE,
+    .CAMP, .FORAGER, .WOODCUTTER, .QUARRY, .FARM, .FIELD,
+    .HOUSE, .WALL, .WINDBREAK, .RAMPART,
+    .SAWMILL, .WORKSHOP, .SHIPWRIGHT,
+];
+bld_cat :: (k: Bld) -> Cat
+{
+    if k == {
+        case .ROAD; #through; case .STOREHOUSE;                         return .ROADS;
+        case .HOUSE; #through; case .WALL; #through; case .WINDBREAK; #through; case .RAMPART; return .SHELTER;
+        case .SAWMILL; #through; case .WORKSHOP; #through; case .SHIPWRIGHT; return .INDUSTRY;
+    }
+    return .RESOURCES;
+}
 
 Role :: enum s32 { NONE; STORAGE; GATHER; FARM; PROCESS; SCOUT; }
 
@@ -155,7 +197,6 @@ BldDef :: struct
     gather: Tile;             // tile harvested by GATHER role
     radius: int;
     slots: int;               // worker posts the player can order filled
-    needs_tile: Tile = .GROUND;
     housing: int;
     wall_tier: int;           // wall-class protection level, 0 = not a wall
     repair_cost: Stock;
@@ -168,12 +209,14 @@ bld_defs_init :: ()
     d := *bld_defs;
     d.*[Bld.DOCK]       = .{name="Dock",       role=.STORAGE, max_hp=0, housing=8};
     d.*[Bld.STOREHOUSE] = .{name="Storehouse", role=.STORAGE, cost=res(wood=15), repair_cost=res(wood=3)};
-    d.*[Bld.HOUSE]      = .{name="House",      cost=res(wood=10), housing=4, repair_cost=res(wood=2)};
+    d.*[Bld.HOUSE]      = .{name="House",      cost=res(wood=10), housing=1, repair_cost=res(wood=2)};
     d.*[Bld.ROAD]       = .{name="Road",       cost=res(stone=1), build_hours=0.5, max_hp=0};
     d.*[Bld.WOODCUTTER] = .{name="Woodcutter", role=.GATHER, cost=res(wood=8), gather=.TREE, radius=7, slots=3, output=res(wood=1), repair_cost=res(wood=2)};
     d.*[Bld.QUARRY]     = .{name="Quarry",     role=.GATHER, cost=res(wood=10), gather=.STONE, radius=2, slots=2, work_hours=3, output=res(stone=1), repair_cost=res(wood=2)};
     d.*[Bld.FORAGER]    = .{name="Forager",    role=.GATHER, cost=res(wood=6), gather=.BUSH, radius=7, slots=2, work_hours=1, output=res(food=1), repair_cost=res(wood=2)};
-    d.*[Bld.FARM]       = .{name="Farm",       role=.FARM, cost=res(wood=12), needs_tile=.FERTILE, slots=1, output=res(food=FARM_YIELD), repair_cost=res(wood=3)};
+    d.*[Bld.FARM]       = .{name="Farm",       role=.FARM, cost=res(wood=12), radius=FARM_RADIUS, slots=2, output=res(food=1), repair_cost=res(wood=3)};
+    d.*[Bld.FIELD]      = .{name="Field",      cost=res(wood=1), build_hours=0.5, repair_cost=res(wood=1)};  // sown, grown and harvested by a farm in range
+    d.*[Bld.RUBBLE]     = .{name="Rubble",     max_hp=0};  // left by storm-destroyed buildings; demolish to clear and salvage
     d.*[Bld.SAWMILL]    = .{name="Sawmill",    role=.PROCESS, cost=res(wood=15, stone=5), slots=1, input=res(wood=1), output=res(planks=1), work_hours=2, repair_cost=res(wood=3)};
     d.*[Bld.WORKSHOP]   = .{name="Workshop",   role=.PROCESS, cost=res(wood=15, stone=10), slots=1, input=res(wood=1, stone=1), output=res(tools=1), work_hours=3, repair_cost=res(stone=3)};
     d.*[Bld.SHIPWRIGHT] = .{name="Shipwright", role=.PROCESS, cost=res(wood=20, stone=10, planks=10), slots=1, input=res(planks=2, tools=1), output=res(parts=1), work_hours=4, repair_cost=res(planks=3)};
@@ -181,6 +224,19 @@ bld_defs_init :: ()
     d.*[Bld.WINDBREAK]  = .{name="Windbreak",  wall_tier=2, cost=res(stone=4, planks=8), build_hours=2, max_hp=160, repair_cost=res(planks=2)};
     d.*[Bld.RAMPART]    = .{name="Rampart",    wall_tier=3, cost=res(stone=12, planks=6, tools=2), build_hours=3, max_hp=250, repair_cost=res(stone=3)};
     d.*[Bld.CAMP]       = .{name="Camp",       role=.SCOUT, cost=res(wood=3), build_hours=1, slots=2, max_hp=40, work_hours=CAMP_SCOUT_HOURS, radius=CAMP_RADIUS, repair_cost=res(wood=1)};
+    // Wall hp from storm damage: a full pass at the top of tier T (= start of tier T+1) does tier_intensity(T+1) * STORM_DMG
+    wall_hp_update();
+}
+
+// Recomputed when params.txt changes. Existing walls keep their hp share of the new maximum.
+wall_hp_update :: ()
+{
+    for * d, k: bld_defs if d.wall_tier > 0
+    {
+        old := d.max_hp;
+        d.max_hp = WALL_HP_MARGIN * tier_intensity(cast(float)(d.wall_tier + 1)) * STORM_DMG;
+        if old > 0 && old != d.max_hp for * isl.buildings if it.kind == cast(Bld) k it.hp *= d.max_hp / old;
+    }
 }
 
 // Biomes: island generation parameters

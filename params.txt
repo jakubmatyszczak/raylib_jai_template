@@ -1,0 +1,38 @@
+# Stormbound gameplay parameters. Saved edits apply in game within a second.
+# Delete this file to get the defaults back.
+
+# --- Storm ---
+STORM_GAP_MIN_DAYS 3     # calm days between storms, minimum
+STORM_GAP_MAX_DAYS 7     # calm days between storms, maximum
+STORM_APPROACH_HOURS 8     # hours for the storm head to sweep the island (tail leaves at the same speed)
+STORM_ENGULF_HOURS 4     # hours the whole island stays engulfed
+
+# --- Workers in storms ---
+STORM_HIDE_LEAD_HOURS 2     # workers head home when the storm is this many hours away; out when it ends
+STORM_EXPOSE_HOURS 1     # hours caught in the storm before a worker is worn out
+STORM_SLOW_HOURS 48     # how long a worn-out worker stays slowed (drawn yellow)
+STORM_SLOW_SPEED 0.5   # speed of a worn-out worker, walking and working (0.5 = half)
+
+# --- Wind shelter ---
+TREE_RESIST 0.25  # storm tiers a tree cuts on the tile behind it (then /2, /4, /8 further down)
+ROCK_RESIST 0.25  # same for a stone deposit
+SMALL_RESIST 0.15  # same for house, woodcutter, quarry, forager, farm
+BIG_RESIST 0.5   # same for dock, storehouse, sawmill, workshop, shipwright
+CAMP_RESIST 0.1   # same for a camp (walls cut their tier, roads and fields nothing)
+CALM_WIND 0.05   # wind left below this share of tier 1 is harmless
+
+# --- Walls ---
+WALL_HP_MARGIN 1.33  # wall hp as a multiple of the damage of the strongest storm of its tier (>1 survives)
+
+# --- Regrowth ---
+SAPLING_CHANCE 0.03  # chance an empty ground tile sprouts a sapling when a storm ends
+FERTILE_CHANCE 0.01  # chance an empty ground tile turns fertile when a storm ends
+SAPLING_GROW_HOURS 72     # hours for a sapling to become a tree
+
+# --- Farming ---
+FARM_GROW_HOURS 12     # hours for a sown field to ripen (slower in storm)
+FIELD_WORK_HOURS 1     # farmer hours to sow or harvest one field
+FIELD_YIELD 4     # food per harvest on plain ground (whole units)
+FIELD_FERTILE_YIELD 6     # food per harvest on fertile soil (whole units)
+CROP_T1_MULT 0.5   # field growth speed at storm tier 1 (1 = normal)
+CROP_HARDY_MULT 0.3   # field growth speed at tier 2 with Hardy crops

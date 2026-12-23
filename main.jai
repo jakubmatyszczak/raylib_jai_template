@@ -11,6 +11,7 @@ rl :: #import "raylib";
 #load "src/ui_island.jai";
 #load "src/ui_screens.jai";
 #load "src/save.jai";
+#load "src/params.jai";
 
 main :: ()
 {
@@ -21,6 +22,8 @@ main :: ()
     g.dude_tex = rl.LoadTexture("res/dude.png");
     g.cutout = rl.LoadShaderFromMemory(null, CUTOUT_FS);
     bld_defs_init();
+    params_init();
+    params_poll();  // loads params.txt (or writes it with defaults)
     g.seed = new_seed();
     if load_game() toast("Save loaded (Ctrl+R deletes it)");
 
@@ -29,6 +32,7 @@ main :: ()
         now := rl.GetTime();
         g.dt = cast(float) clamp(now - g.last_time, 0.0, 0.1);
         g.last_time = now;
+        params_poll();
         g.sw = xx rl.GetScreenWidth();
         g.sh = xx rl.GetScreenHeight();
         g.mouse = rl.GetMousePosition();

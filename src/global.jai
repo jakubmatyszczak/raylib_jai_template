@@ -24,6 +24,7 @@ Globals :: struct
     last_island: int;           // to reset camera on new island
     show_storm: bool;
     show_wind := true;          // F2: wind flow trails + red damage regions
+    build_cat: Cat = .RESOURCES; // build bar category (keys 1-4)
     storm_dark: float;          // 0..1, eased toward 1 while a storm is on (scene darkening)
     dt: float;                  // real seconds since last frame (from GetTime; GetFrameTime can report 0)
     last_time: float64;

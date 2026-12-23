@@ -18,7 +18,7 @@ BLD_COLORS :: rl.Color.[
     .{130, 90, 50, 255},   // woodcutter
     .{120, 120, 128, 255}, // quarry
     .{150, 120, 80, 255},  // forager
-    .{110, 80, 45, 255},   // farm (soil)
+    .{165, 110, 60, 255},  // farm (barn)
     .{180, 120, 60, 255},  // sawmill
     .{70, 110, 170, 255},  // workshop
     .{170, 70, 170, 255},  // shipwright
@@ -26,6 +26,8 @@ BLD_COLORS :: rl.Color.[
     .{200, 175, 120, 255}, // camp (tent canvas)
     .{135, 100, 60, 255},  // wall (wood palisade)
     .{140, 140, 145, 255}, // rampart (stone)
+    .{110, 80, 45, 255},   // field (soil)
+    .{125, 115, 100, 255}, // rubble
 ];
 
 TIER_COLORS :: rl.Color.[.{0, 0, 0, 0}, .{240, 220, 60, 90}, .{240, 130, 40, 120}, .{220, 30, 30, 150}];
@@ -68,6 +70,7 @@ island_screen :: ()
 
     draw_tile_tip();
     draw_deck_tip();
+    if g.show_wind draw_shelter_tip();
     draw_top_bar();
     draw_build_bar();
     if g.selected >= 0 draw_info_panel(*isl.buildings[g.selected]);
@@ -210,7 +213,7 @@ wind_block :: (i: int) -> float
     {
         k := isl.buildings[b].kind;
         if bld_defs[k].wall_tier > 0 v = 1;
-        else if k != .ROAD && k != .FARM v = max(v, 0.5);
+        else if k != .ROAD && k != .FIELD v = max(v, 0.5);
     }
     return v;
 }
@@ -351,7 +354,7 @@ draw_dust :: (time: float)
         if v < DUST_MIN_WIND || !in_wave(i / MAP_SIZE) || !visible(i) continue;
         if isl.tiles[i] != .GROUND && isl.tiles[i] != .FERTILE continue;
         b := isl.bld[i];
-        if b >= 0 && isl.buildings[b].kind != .ROAD && isl.buildings[b].kind != .FARM continue;
+        if b >= 0 && isl.buildings[b].kind != .ROAD && isl.buildings[b].kind != .FIELD continue;
 
         x0, z0 := cast(float)(i % MAP_SIZE), cast(float)(i / MAP_SIZE);
         n := clamp(cast(int)(v * 8) + 4, 4, 12);  // stronger wind, more puffs
@@ -371,6 +374,67 @@ draw_dust :: (time: float)
             sz := (0.08 + 0.14 * f) * size_k;                      // spreads as it goes
             a := (1 - f) * min(1.0, f * 6) * (0.6 + 0.4 * min(1.0, v)) * 230 * g.storm_dark;
             if a >= 2 box(px, py, pz, sz, sz * 0.7, sz, .{230, 215, 180, cast(u8) a});
+        }
+    }
+}
+
+// Dust from building sites while a builder is at work there (construction, repair, demolition). Stateless like draw_dust.
+draw_build_dust :: (time: float)
+{
+    for * w: isl.workers
+    {
+        if w.job.kind != .BUILD || w.path_i < w.path.count continue;  // still walking there
+        b := *isl.buildings[w.job.b];
+        if !visible(ti(b.x, b.y)) continue;
+        x0, z0 := cast(float) b.x, cast(float) b.y;
+        big := ifx b.demolishing then 1.8 else 1.0;  // tearing down kicks up more
+        for k: 0..cast(int)(10 * big) - 1
+        {
+            s := w.job.b * 64 + k;
+            p := time * 1.3 / (0.8 + hash(s + 3)) + hash(s);
+            cycle := floor(p);
+            f := p - cycle;
+            seed := s + cast(int) cycle * 131;
+            a0 := hash(seed + 5) * TAU;                      // puffs spread out from the middle of the site
+            r := (0.15 + 0.35 * hash(seed + 9) + 0.25 * f) * (0.6 + 0.4 * big);
+            px, pz := x0 + 0.5 + cos(a0) * r, z0 + 0.5 + sin(a0) * r;
+            py := 0.05 + f * (0.3 + 0.3 * hash(seed + 11)) * big;  // rises
+            sz := (0.07 + 0.16 * f) * big;                      // and spreads
+            a := (1 - f) * min(1.0, f * 5) * 170;
+            if a >= 2 box(px, py, pz, sz, sz * 0.8, sz, .{205, 185, 150, cast(u8) a});
+        }
+    }
+}
+
+// Big dust burst where the storm just wrecked a building, about a second long (real time).
+Burst :: struct { tile: int; t0: float64; }
+bursts: [..] Burst;
+BURST_SECONDS :: 1.2;
+
+draw_bursts :: ()
+{
+    now := rl.GetTime();
+    for wreck_fx array_add(*bursts, .{it, now});
+    wreck_fx.count = 0;
+    i := 0;
+    while i < bursts.count
+    {
+        b := bursts[i];
+        f := cast(float)((now - b.t0) / BURST_SECONDS);  // 0..1 through the burst
+        if f >= 1 { array_unordered_remove_by_index(*bursts, i); continue; }
+        i += 1;
+        if !visible(b.tile) continue;
+        cx, cz := cast(float)(b.tile % MAP_SIZE) + 0.5, cast(float)(b.tile / MAP_SIZE) + 0.5;
+        for k: 0..39
+        {
+            s := b.tile * 64 + k;
+            a0 := hash(s) * TAU;
+            out := (0.1 + 0.9 * hash(s + 1)) * (1 - (1 - f) * (1 - f));  // shoots out fast, slows down
+            px, pz := cx + cos(a0) * out, cz + sin(a0) * out;
+            py := 0.05 + (0.3 + 0.9 * hash(s + 2)) * sin(min(1.0, f * 1.5) * PI * 0.5);
+            sz := (0.15 + 0.2 * hash(s + 3)) * (0.6 + 1.6 * f);
+            a := (1 - f) * 220;
+            box(px, py, pz, sz, sz * 0.8, sz, .{200, 180, 145, cast(u8) a});
         }
     }
 }
@@ -485,7 +549,7 @@ world_click :: ()
     }
     if g.tool >= 0
     {
-        paint := (g.tool == xx Bld.ROAD || bld_defs[g.tool].wall_tier > 0) && rl.IsMouseButtonDown(.LEFT);  // drag to lay lines
+        paint := (g.tool == xx Bld.ROAD || g.tool == xx Bld.FIELD || bld_defs[g.tool].wall_tier > 0) && rl.IsMouseButtonDown(.LEFT);  // drag to lay lines
         if g.clicked || paint cmd_place(cast(Bld) g.tool, x, y);
         return;
     }
@@ -495,6 +559,50 @@ world_click :: ()
         g.selected = isl.bld[ti(x, y)];
         g.sel_tile = ifx g.selected < 0 && visible(ti(x, y)) then ti(x, y) else -1;
     }
+}
+
+// Wind view (F2): box at the cursor with the hovered tile's storm forecast, what shelters it and what is left.
+draw_shelter_tip :: ()
+{
+    if g.over_ui return;
+    x, y := mouse_tile();
+    if !in_map(x, y) return;
+    i := ti(x, y);
+    if !visible(i) || isl.tiles[i] == .WATER return;
+
+    raw := tier_value(storm_strength() * edge_falloff(y));
+    left := tier_value(isl.intensity[i]);
+    src := "";
+    k := 1.0;
+    for d: 1..SHELTER_REACH
+    {
+        if in_map(x, y - d)
+        {
+            c := resist_at(ti(x, y - d)) * k;
+            if c > 0 src = tprint("%  % -%", src, shelter_name(ti(x, y - d)), formatFloat(c, trailing_width = 2, zero_removal = .YES));
+        }
+        k *= 0.5;
+    }
+
+    f2 :: (v: float) -> string { return tprint("%", formatFloat(v, trailing_width = 2, zero_removal = .YES)); }
+    from := tprint("From:%", src);
+    w := max(300.0, cast(float) rl.MeasureText(temp_c_string(from), 16) + 16);
+    r := rect(g.mouse.x + 18, g.mouse.y + 18, w, ifx src then 98.0 else 76.0);
+    panel(r);
+    text(r.x + 8, r.y + 6,  tprint("Storm: tier %", f2(raw)), 18, rl.YELLOW);
+    text(r.x + 8, r.y + 28, tprint("Shelter: -% tiers", f2(isl.shelter[i])), 18, ifx isl.shelter[i] > 0 then rl.SKYBLUE else COL_DIM);
+    text(r.x + 8, r.y + 50, ifx isl.intensity[i] <= 0 then "Left: calm (harmless)" else tprint("Left: tier % (tier % damage)", f2(left), isl.tier[i]),
+         18, ifx isl.intensity[i] <= 0 then rl.GREEN else rl.ORANGE);
+    if src text(r.x + 8, r.y + 74, from, 16, COL_DIM);
+}
+
+// What shelters tile i, for the shelter tip.
+shelter_name :: (i: int) -> string
+{
+    if isl.tiles[i] == .TREE  return "tree";
+    if isl.tiles[i] == .STONE return "rock";
+    if isl.bld[i] >= 0 return bld_defs[isl.buildings[isl.bld[i]].kind].name;
+    return "?";
 }
 
 // Small box next to a clicked resource tile: what it is and how much is left.
@@ -508,14 +616,17 @@ draw_tile_tip :: ()
         case .TREE;    name, unit = "Tree", "wood";
         case .STONE;   name, unit = "Stone deposit", "stone";
         case .BUSH;    name, unit = "Berry bush", "food";
-        case .FERTILE; name = "Fertile soil (farms)";
+        case .FERTILE; name = "Fertile soil (richer fields)";
+        case .GROUND;  if isl.sapling[i] > 0 && isl.bld[i] < 0 name = "Sapling (buildable)"; else { g.sel_tile = -1; return; }
         case; g.sel_tile = -1; return;  // depleted or not a resource
     }
+
     p := rl.GetWorldToScreen(.{cast(float)(i % MAP_SIZE) + 1, tile_top(i), cast(float)(i / MAP_SIZE)}, g.cam);
     r := rect(p.x + 6, p.y, 230, 76);
     panel(r);
     text(r.x + 8, r.y + 6, name, 18, rl.YELLOW);
     if unit.count > 0 text(r.x + 8, r.y + 28, tprint("% % left", isl.amount[i], unit), 18);
+    if isl.tiles[i] == .GROUND text(r.x + 8, r.y + 28, tprint("Tree in % h", cast(int)(SAPLING_GROW_HOURS - isl.sapling[i])), 18);
     if isl.tiles[i] == .TREE && isl.chop[i] text(r.x + 120, r.y + 28, "(marked)", 18, rl.ORANGE);
     text(r.x + 8, r.y + 50, tprint("Storm forecast: tier %", isl.tier[i]), 16, COL_DIM);
 }
@@ -669,7 +780,8 @@ tile_quad_corners :: (i: int, y: float, col: rl.Color, a00: float, a10: float, a
 storm_presence :: (z: float) -> float
 {
     if !isl.storm_on return 0;
-    return clamp((STORM_WAVE_ROWS / 2.0 - abs(z - storm_front())) / 2.0, 0.0, 1.0) * g.storm_dark;
+    tail, head := storm_band();
+    return clamp(min(z - tail, head - z) / 2.0, 0.0, 1.0) * g.storm_dark;
 }
 
 // Ground tints that blend across tile edges: storm band shadow (slides with the front) and red wind damage (F2).
@@ -697,14 +809,17 @@ draw_smooth_overlays :: ()
     }
 }
 
-// Tints the tiles a tier `tier` wall at (x, y) covers: 1st tile behind (south) cuts `tier`, then one less per tile.
-draw_cover :: (x: int, y: int, tier: int)
+// Tints the tiles sheltered by resistance r at (x, y): r, r/2, r/4, r/8 tiers cut going south. Stronger tint = bigger cut.
+draw_cover :: (x: int, y: int, r: float)
 {
-    for d: 1..tier
+    k := 1.0;
+    for d: 1..SHELTER_REACH
     {
-        if !in_map(x, y + d) continue;
+        c := r * k;
+        k *= 0.5;
+        if !in_map(x, y + d) || c < 0.02 continue;
         i := ti(x, y + d);
-        tile_quad(i, tile_top(i) + 0.05, .{80, 200, 255, cast(u8)(50 + 45 * (tier - d + 1))});
+        tile_quad(i, tile_top(i) + 0.05, .{80, 200, 255, cast(u8)(30 + 50 * clamp(c, 0.0, 3.0))});
     }
 }
 
@@ -744,7 +859,7 @@ tile_top :: (i: int) -> float
     if b >= 0
     {
         k := isl.buildings[b].kind;
-        return ifx k == .ROAD || k == .FARM then 0.05 else 0.8;
+        return ifx k == .ROAD || k == .FIELD then 0.05 else ifx k == .RUBBLE then 0.25 else 0.8;
     }
     if isl.tiles[i] ==
     {
@@ -788,6 +903,14 @@ draw_world :: ()
             continue;
         }
         box(cx, -0.4, cz, 1, 0.4, 1, shade(TILE_COLORS[t], 0.93 + 0.1 * hash(i)));
+        if isl.sapling[i] > 0 && isl.bld[i] < 0  // sapling: thin stem and a small crown growing toward tree size
+        {
+            k := clamp(isl.sapling[i] / SAPLING_GROW_HOURS, 0.0, 1.0);
+            ox, oz := (hash(i + 7) - 0.5) * 0.3, (hash(i + 13) - 0.5) * 0.3;
+            h := 0.15 + 0.35 * k;
+            box(cx + ox, 0, cz + oz, 0.05, h * 0.6, 0.05, .{95, 65, 40, 255});
+            box(cx + ox, h * 0.5, cz + oz, 0.12 + 0.25 * k, h * 0.5, 0.12 + 0.25 * k, .{70, 150, 60, 255});
+        }
         if t ==
         {
             case .TREE;
@@ -830,7 +953,7 @@ draw_world :: ()
     // Groups idle on the same tile share one big circle, each taking a pie slice of it
     on_tile := NewArray(N, s32,, allocator = temp);
     slice   := NewArray(isl.workers.count, s32,, allocator = temp);
-    for * w, wi: isl.workers if w.path_i >= w.path.count
+    for * w, wi: isl.workers if w.path_i >= w.path.count && !sheltered(w)
     {
         t := crowd_tile(w);
         slice[wi] = on_tile[t];
@@ -838,6 +961,7 @@ draw_world :: ()
     }
     for * w, wi: isl.workers
     {
+        if sheltered(w) { w.crowd_init = false; continue; }  // inside a home: not drawn, reappears at the door
         x, z := cast(float)(crowd_tile(w) % MAP_SIZE) + 0.5, cast(float)(crowd_tile(w) / MAP_SIZE) + 0.5;
         moving := w.path_i < w.path.count;
         if moving
@@ -899,7 +1023,7 @@ draw_world :: ()
             y := ifx speed > 0.15 then abs(sin(time * 14 + d.phase)) * 0.035 else 0.0;
             tw, th := cast(float) g.dude_tex.width, cast(float) g.dude_tex.height;
             src := rl.Rectangle.{0, 0, ifx d.face_left then -tw else tw, th};  // negative width flips horizontally
-            tint := ifx w.hunger > 0 then rl.Color.{255, 110, 110, 255} else rl.Color.{d.tint, d.tint, d.tint, 255};
+            tint := ifx w.hunger > 0 then rl.Color.{255, 110, 110, 255} else ifx w.slow > 0 then rl.Color.{255, 225, 60, 255} else rl.Color.{d.tint, d.tint, d.tint, 255};  // red hungry, yellow worn out by storm
             rl.DrawBillboardRec(g.cam, g.dude_tex, src, .{d.pos.x, y + DUDE_H / 2, d.pos.y}, .{DUDE_H * tw / th, DUDE_H}, tint);
             if w.carry > 0 && di % 3 == 0 box(d.pos.x, y + DUDE_H, d.pos.y, 0.1, 0.08, 0.1, RES_COLORS[w.carry_res]);
         }
@@ -914,6 +1038,12 @@ draw_world :: ()
         rl.DrawCubeWires(.{fx + 0.5, 0.5, fz + 0.5}, 1.02, 1.0, 1.02, rl.YELLOW);
         rad := cast(float) bld_defs[b.kind].radius;
         if rad > 0 ground_outline(fx - rad, fz - rad, fx + rad + 1, fz + rad + 1, rl.YELLOW);
+    }
+    if g.tool >= 0 && g.tool < BLD_COUNT && bld_defs[g.tool].radius > 0 && !g.over_ui  // work area of the building being placed
+    {
+        x, y := mouse_tile();
+        rad := cast(float) bld_defs[g.tool].radius;
+        if in_map(x, y) ground_outline(x - rad, y - rad, x + rad + 1, y + rad + 1, rl.YELLOW);
     }
     if g.sel_tile >= 0
     {
@@ -933,18 +1063,20 @@ draw_world :: ()
         if tier > 0 tile_quad(i, tile_top(i) + 0.03, TIER_COLORS[tier]);
     }
     draw_dust(time);
+    draw_build_dust(time);
+    draw_bursts();
     if g.show_wind draw_wind(dt);
 
-    // Wall cover preview: tiles the selected / about-to-be-placed wall protects; stronger tint = more tiers cut
+    // Shelter preview: tiles the selected / about-to-be-placed building shelters; stronger tint = more tiers cut
     if g.selected >= 0
     {
         b := *isl.buildings[g.selected];
-        if bdef(b).wall_tier > 0 draw_cover(b.x, b.y, bdef(b).wall_tier);
+        draw_cover(b.x, b.y, kind_resist(b.kind));
     }
-    if g.tool >= 0 && g.tool < BLD_COUNT && bld_defs[g.tool].wall_tier > 0 && !g.over_ui
+    if g.tool >= 0 && g.tool < BLD_COUNT && !g.over_ui
     {
         x, y := mouse_tile();
-        if in_map(x, y) draw_cover(x, y, bld_defs[g.tool].wall_tier);
+        if in_map(x, y) draw_cover(x, y, kind_resist(cast(Bld) g.tool));
     }
 
     if g.tool >= 0 && !g.over_ui
@@ -961,9 +1093,9 @@ draw_world :: ()
     if isl.storm_on
     {
         WAVE_H :: 3.0;
-        front := storm_front();
-        z0 := clamp(front - STORM_WAVE_ROWS / 2.0, 0.0, cast(float) MAP_SIZE);
-        z1 := clamp(front + STORM_WAVE_ROWS / 2.0, 0.0, cast(float) MAP_SIZE);
+        tail, head := storm_band();
+        z0 := clamp(tail, 0.0, cast(float) MAP_SIZE);
+        z1 := clamp(head, 0.0, cast(float) MAP_SIZE);
         if z1 > z0
         {
             box(MAP_SIZE / 2.0, 0, (z0 + z1) / 2, MAP_SIZE, WAVE_H, z1 - z0, .{40, 50, 90, 70});
@@ -971,7 +1103,7 @@ draw_world :: ()
             RAIN_SLANT :: 0.7;   // horizontal drift per unit of fall (0 = vertical)
             STREAK     :: 0.5;   // streak length in fall units
             band := z1 - z0;
-            for k: 0..399
+            for k: 0..cast(int)(band * 33)  // ~400 drops per 12 rows, so density stays the same as the band grows
             {
                 fall := time * 1.6 + hash(k + 2000);
                 cycle := cast(int) floor(fall);
@@ -995,9 +1127,11 @@ draw_building :: (b: *Building, bi: int)
     cx, cz := cast(float) b.x + 0.5, cast(float) b.y + 0.5;
     col := BLD_COLORS[b.kind];
 
-    if !b.built  // construction site: foundation, scaffold frame, walls rising with build progress
+    // Construction site: foundation, scaffold frame, walls rising with build progress.
+    // Demolition plays it in reverse: the building is shown as the site block, sinking as work_left runs out.
+    if !b.built || b.demolishing
     {
-        p := clamp(1 - b.work_left / d.build_hours, 0.0, 1.0);
+        p := clamp(ifx b.demolishing then b.work_left / demolish_hours(b) else 1 - b.work_left / d.build_hours, 0.0, 1.0);
         box(cx, 0, cz, 0.9, 0.04, 0.9, .{150, 130, 100, 255});
         if p > 0 box(cx, 0.04, cz, 0.6, 0.6 * p, 0.6, col);
         if b.kind != .ROAD rl.DrawCubeWires(.{cx, 0.35, cz}, 0.7, 0.7, 0.7, .{215, 185, 120, 255});
@@ -1007,6 +1141,18 @@ draw_building :: (b: *Building, bi: int)
     pile := true;
     if b.kind ==
     {
+        case .RUBBLE;  // heap of broken pieces in the old building's colour, plus some beams
+            old := shade(BLD_COLORS[b.was], 0.7);
+            for k: 0..6
+            {
+                s := ti(b.x, b.y) * 16 + k;
+                px, pz := cx + (hash(s) - 0.5) * 0.6, cz + (hash(s + 1) - 0.5) * 0.6;
+                sz := 0.12 + 0.14 * hash(s + 2);
+                box(px, 0, pz, sz, sz * (0.5 + hash(s + 3)), sz, ifx k % 3 == 0 then col else old);
+            }
+            box(cx - 0.05, 0.08, cz + 0.05, 0.7, 0.05, 0.06, COL_WOOD);
+            box(cx + 0.1, 0.12, cz - 0.1, 0.06, 0.05, 0.55, shade(COL_WOOD, 0.85));
+            pile = false;
         case .DOCK;
             // Pier into the sea, boat alongside. Hull grows with Hull upgrades, sail with Sails.
             box(cx, -0.08, cast(float) b.y + 1.3, 0.8, 0.14, 2.6, .{170, 150, 120, 255});
@@ -1039,11 +1185,19 @@ draw_building :: (b: *Building, bi: int)
         case .FORAGER;
             box(cx - 0.1, 0, cz - 0.1, 0.45, 0.32, 0.45, col);
             roof(cx - 0.1, 0.32, cz - 0.1, 0.53, 0.25, 0.55, .{80, 140, 60, 255});
-        case .FARM;
+        case .FARM;  // barn with a hay stack
+            box(cx - 0.1, 0, cz - 0.05, 0.6, 0.42, 0.55, col);
+            roof(cx - 0.1, 0.42, cz - 0.05, 0.68, 0.28, 0.63, .{150, 50, 40, 255});
+            box(cx + 0.3, 0, cz + 0.3, 0.22, 0.18, 0.22, .{225, 195, 90, 255});
+        case .FIELD;  // furrows when empty, crop rows growing green to gold
             box(cx, 0, cz, 0.96, 0.05, 0.96, col);
-            grow := b.progress / FARM_GROW_HOURS;
-            crop := mix(.{90, 165, 60, 255}, .{225, 195, 60, 255}, grow);
-            for r: 0..3 box(cx - 0.33 + 0.22 * r, 0.05, cz, 0.1, 0.04 + 0.3 * grow, 0.82, crop);
+            if b.progress > 0
+            {
+                grow := clamp(b.progress / FARM_GROW_HOURS, 0.0, 1.0);
+                crop := mix(.{90, 165, 60, 255}, .{225, 195, 60, 255}, grow);
+                for r: 0..3 box(cx - 0.33 + 0.22 * r, 0.05, cz, 0.1, 0.04 + 0.3 * grow, 0.82, crop);
+            }
+            else for r: 0..3 box(cx - 0.33 + 0.22 * r, 0.05, cz, 0.08, 0.02, 0.86, shade(col, 0.75));
         case .SAWMILL;
             box(cx - 0.08, 0, cz - 0.1, 0.62, 0.4, 0.5, col);
             roof(cx - 0.08, 0.4, cz - 0.1, 0.7, 0.25, 0.6, .{110, 70, 40, 255});
@@ -1119,10 +1273,26 @@ draw_build_bar :: ()
     y := g.sh - BUILD_BAR_H;
     panel(rect(0, y, g.sw, BUILD_BAR_H));
     x := 6.0;
-    for k: 1..BLD_COUNT-1
+
+    // Category tabs (keys 1-4), then the buildings of the open category in suggested build order
+    for c: 0..CAT_NAMES.count-1
     {
-        kind := cast(Bld) k;
+        r := rect(x, y + 6, 100, BUILD_BAR_H - 12);
+        key := cast(rl.KeyboardKey)(cast(s32) rl.KeyboardKey.ONE + c);
+        if button(r, tprint("%:%", c + 1, CAT_NAMES[c]), active = g.build_cat == xx c, size = 16) || rl.IsKeyPressed(key)
+        {
+            g.build_cat = xx c;
+            if g.tool >= 0 && g.tool < BLD_COUNT && bld_cat(xx g.tool) != g.build_cat g.tool = -1;
+        }
+        x += 104;
+    }
+    x += 16;
+
+    for kind: BUILD_MENU
+    {
+        if bld_cat(kind) != g.build_cat continue;
         if kind == .WINDBREAK && mod(.WINDBREAK) < 1 continue;
+        k := cast(int) kind;
         r := rect(x, y + 6, 98, BUILD_BAR_H - 12);
         if button(r, bld_defs[k].name, active = g.tool == k, size = 16) { g.tool = ifx g.tool == k then -1 else k; g.selected = -1; }
         if rl.CheckCollisionPointRec(g.mouse, r) text(r.x, y - 44, tprint("Cost:%", stock_text(bld_defs[k].cost)), 18, rl.YELLOW);
@@ -1143,7 +1313,8 @@ draw_info_panel :: (b: *Building)
 
     line(d.name, rl.YELLOW);
     status := "Idle";
-    if !b.built status = "Under construction";
+    if b.demolishing status = tprint("Demolishing (%1 h left)", formatFloat(b.work_left, trailing_width = 1));
+    else if !b.built status = "Under construction";
     else if b.repairing status = "Needs repair";
     else if b.operators > 0 status = "Working";
     else if d.role == .PROCESS && at_limit(b) status = "Limit reached";
@@ -1152,16 +1323,40 @@ draw_info_panel :: (b: *Building)
     line(tprint("Status: %", status));
     line(tprint("Storm tier: % (forecast), now %", isl.tier[ti(b.x, b.y)], storm_tier(ti(b.x, b.y))));
     if d.max_hp > 0 line(tprint("HP: %/%", cast(int) b.hp, cast(int) d.max_hp));
-    if !b.built || b.repairing line(tprint("Missing:%", stock_text(b.need)));
-    if d.role == .STORAGE line(tprint("Stored:%", stock_text(b.stock)));
-    else if b.kind != .ROAD && d.wall_tier == 0 line(tprint("Output:%", stock_text(b.stock)));
-    if d.wall_tier > 0
+    if b.demolishing line(tprint("Returns when done:%", stock_text(b.stock)));
+    else if !b.built || b.repairing line(tprint("Missing:%", stock_text(b.need)));
+    if b.demolishing {}
+    else if d.role == .STORAGE line(tprint("Stored:%", stock_text(b.stock)));
+    else if b.kind == .RUBBLE { line(tprint("Ruins of a % (storm).", bld_defs[b.was].name)); line(tprint("Salvage:%", stock_text(b.stock))); }
+    else if b.kind != .ROAD && b.kind != .FIELD && d.wall_tier == 0 line(tprint("Output:%", stock_text(b.stock)));
+    if b.kind == .FIELD && b.built
+    {
+        line(ifx b.progress <= 0 then "Empty: needs sowing" else ifx b.progress >= FARM_GROW_HOURS then "Ripe: needs harvest"
+             else tprint("Growing: %1%%", cast(int)(100 * b.progress / FARM_GROW_HOURS)));
+        farmed := false;
+        for isl.buildings if it.alive && it.built && it.kind == .FARM && abs(it.x - b.x) <= FARM_RADIUS && abs(it.y - b.y) <= FARM_RADIUS farmed = true;
+        if !farmed line("No farm in range: nobody works it", rl.ORANGE);
+        line(tprint("Harvest: % food", cast(int)(ifx isl.tiles[ti(b.x, b.y)] == .FERTILE then FIELD_FERTILE_YIELD else FIELD_YIELD)));
+    }
+    if b.kind == .FARM
+    {
+        empty, growing, ripe := 0, 0, 0;
+        for isl.buildings
+        {
+            if !it.alive || !it.built || it.kind != .FIELD || abs(it.x - b.x) > FARM_RADIUS || abs(it.y - b.y) > FARM_RADIUS continue;
+            if it.progress <= 0 empty += 1; else if it.progress >= FARM_GROW_HOURS ripe += 1; else growing += 1;
+        }
+        line(tprint("Fields: % empty, % growing, % ripe", empty, growing, ripe));
+    }
+    r := kind_resist(b.kind);
+    if r > 0
     {
         cut := "";
-        for k: 0..d.wall_tier-1 cut = tprint("% -%", cut, d.wall_tier - k);
-        line(tprint("Wall tier %. Cuts tiers behind:%", d.wall_tier, cut));
-        line(tprint("Withstands tier %. Blocks walking.", d.wall_tier), COL_DIM);
+        k := 1.0;
+        for 1..SHELTER_REACH { cut = tprint("% -%", cut, formatFloat(r * k, trailing_width = 2, zero_removal = .YES)); k *= 0.5; }
+        line(tprint("Shelter, tiers cut behind:%", cut));
     }
+    if d.wall_tier > 0 line(tprint("Wall tier %: withstands tier %. Blocks walking.", d.wall_tier, d.wall_tier), COL_DIM);
     if d.role == .PROCESS
     {
         line(tprint("Input:%", stock_text(b.input)));
@@ -1195,9 +1390,9 @@ draw_info_panel :: (b: *Building)
         for p: 0..2 if button(rect(x + p * 105, y, 100, 28), names[p], active = b.priority == p) cmd_set_priority(g.selected, p);
         y += 36;
     }
-    if b.kind != .DOCK
+    if b.kind != .DOCK && !b.demolishing
     {
-        if button(rect(x, y, PANEL_W - 20, 28), tprint("Demolish (get back:%)", stock_text(demolish_refund(b))), size = 16) { cmd_demolish(g.selected); g.selected = -1; return; }
+        if button(rect(x, y, PANEL_W - 20, 28), tprint("Demolish (get back:%)", stock_text(demolish_refund(b))), size = 16) { cmd_demolish(g.selected); return; }
         y += 36;
     }
     if b.kind == .DOCK draw_dock_panel(x, y);

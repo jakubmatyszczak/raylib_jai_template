@@ -25,9 +25,11 @@ Building :: struct
     want: int;          // slots the player ordered filled
     staff: int;         // workers posted here
     depleted: bool;     // gatherer found nothing to harvest today
+    demolishing: bool;  // being torn down: builders work off work_left, then stock (the refund) goes to storage
+    was: Bld;           // RUBBLE: the building it used to be (progress = hours to clear it)
 }
 
-JobKind :: enum s32 { NONE; HAUL; BUILD; OPERATE; }
+JobKind :: enum s32 { NONE; HAUL; BUILD; OPERATE; SHELTER; }  // SHELTER: b = home (-1: none reachable), stage 1 = inside
 
 Job :: struct
 {
@@ -53,6 +55,9 @@ Worker :: struct
     hunger: int;
     idle: float;
     post := -1;     // building this worker is posted to (works only there), or -1
+    exposed: float; // hours spent in the storm without a break
+    slow: float;    // hours left of the storm slowdown
+    slow_acc: float;
     // Presentation only: the crowd of sprites drawn for this worker
     crowd: [CROWD] Dude;
     crowd_center: Vector2;
@@ -78,8 +83,9 @@ Island :: struct
     bld: [N]int;          // building index or -1
     seen: [N]bool;        // fog of war: within 1 tile of a revealed tile
     intensity: [N]float;  // strength the next/current storm has on each tile
-    shelter: [N]float;
+    shelter: [N]float;    // storm tiers cut on this tile by everything upwind (wind_cut)
     tier: [N]int;         // forecast tier; only has effect while storm_on
+    sapling: [N]float;    // hours a sapling has grown on this tile, 0 = none (buildable; becomes a tree at SAPLING_GROW_HOURS)
     storm_on: bool;
     storm_timer: float;   // hours until next storm, or hours left of current one
     buildings: [..]Building;
@@ -136,6 +142,7 @@ island_generate :: (biome: Biome, tree_mult: float, food_mult: float, crew: int,
     {
         i := ti(x, y);
         isl.bld[i] = -1;
+        isl.sapling[i] = 0;
         isl.amount[i] = 0;
         isl.chop[i] = false;
         isl.seen[i] = false;
@@ -221,24 +228,44 @@ edge_falloff :: (y: int) -> float
     return lerp(1.0, STORM_MIN_FALLOFF, cast(float) y / (MAP_SIZE - 1));
 }
 
-// Soft shelter from trees (walls use the tier rule in wall_cover instead).
-shield_at :: (i: int) -> float
+// Wind shelter: everything standing upwind (north) lowers the storm on the tiles behind it. A source with resistance R
+// cuts R tiers on the 1st tile behind, R/2 on the 2nd, R/4, R/8, then nothing. Cuts from all sources add up
+// (a solid column of one kind can't pass 2R). Wind left below CALM_WIND x tier 1 is harmless.
+SHELTER_REACH :: 4;
+
+// Resistance in tiers of whatever stands on tile i (finished buildings, trees, rocks).
+resist_at :: (i: int) -> float
 {
-    return ifx isl.tiles[i] == .TREE then TREE_SHIELD else 0.0;
+    if isl.tiles[i] == .TREE  return TREE_RESIST;
+    if isl.tiles[i] == .STONE return ROCK_RESIST;
+    bi := isl.bld[i];
+    if bi < 0 || !isl.buildings[bi].built return 0;
+    return kind_resist(isl.buildings[bi].kind);
 }
 
-// Storm tiers cut from tile (x, y) by finished walls north of it: a tier T wall d tiles up cuts T - d + 1. Strongest wins.
-wall_cover :: (x: int, y: int) -> int
+// Resistance a finished building of this kind gives: walls their tier, other buildings a little.
+kind_resist :: (k: Bld) -> float
 {
-    best := 0;
-    for d: 1..WALL_MAX_TIER
-    {
-        if !in_map(x, y - d) continue;
-        b := isl.bld[ti(x, y - d)];
-        if b < 0 || !isl.buildings[b].built continue;
-        best = max(best, bld_defs[isl.buildings[b].kind].wall_tier - d + 1);
+    if bld_defs[k].wall_tier > 0 return cast(float) bld_defs[k].wall_tier;
+    if k == {
+        case .ROAD; #through; case .FIELD; #through; case .RUBBLE; return 0;
+        case .CAMP; return CAMP_RESIST;
+        case .DOCK; #through; case .STOREHOUSE; #through; case .SAWMILL; #through; case .WORKSHOP; #through; case .SHIPWRIGHT;
+            return BIG_RESIST;
     }
-    return best;
+    return SMALL_RESIST;
+}
+
+// Total tiers cut from tile (x, y) by everything upwind of it.
+wind_cut :: (x: int, y: int) -> float
+{
+    cut, k := 0.0, 1.0;
+    for d: 1..SHELTER_REACH
+    {
+        if in_map(x, y - d) cut += resist_at(ti(x, y - d)) * k;
+        k *= 0.5;
+    }
+    return cut;
 }
 
 // Intensity <-> continuous tier (1.0 = TIER1 threshold ...), linear between thresholds, extended past tier 3.
@@ -262,18 +289,10 @@ storm_update :: ()
     s := storm_strength();
     for y: 0..MAP_SIZE-1  for x: 0..MAP_SIZE-1
     {
-        shield := 0.0;
-        for wy: y-SHELTER_WINDOW_K..y-1  for wx: x-1..x+1
-            if in_map(wx, wy) shield += shield_at(ti(wx, wy));
         i := ti(x, y);
-        isl.shelter[i] = clamp(shield, 0.0, 1.0);
-        v := s * edge_falloff(y) * (1 - isl.shelter[i]);
-        cover := wall_cover(x, y);
-        if cover > 0
-        {
-            t := tier_value(v) - cast(float) cover;
-            v = ifx t < 1 then 0.0 else tier_intensity(t);  // cut below tier 1: no wind at all
-        }
+        isl.shelter[i] = wind_cut(x, y);  // tiers cut
+        v := tier_intensity(max(0.0, tier_value(s * edge_falloff(y)) - isl.shelter[i]));
+        if v < CALM_WIND * TIER1 v = 0;  // harmless breeze
         isl.intensity[i] = v;
         isl.tier[i] = ifx v >= TIER3 then 3 else ifx v >= TIER2 then 2 else ifx v >= TIER1 then 1 else 0;
     }
@@ -283,9 +302,10 @@ storm_update :: ()
 dock_days_to_t3 :: () -> float
 {
     i := isl.dock_tile;
-    factor := edge_falloff(i / MAP_SIZE) * (1 - isl.shelter[i]);
+    factor := edge_falloff(i / MAP_SIZE);
     if factor <= 0 return 999;
-    return max(0.0, (TIER3 / factor - storm_strength()) / STORM_GROWTH_PER_DAY);
+    need := tier_intensity(3 + isl.shelter[i]) / factor;  // raw strength that is still tier 3 after the cut
+    return max(0.0, (need - storm_strength()) / STORM_GROWTH_PER_DAY);
 }
 
 storm_gap_hours :: () -> float
@@ -293,16 +313,23 @@ storm_gap_hours :: () -> float
     return floor(rand_range(STORM_GAP_MIN_DAYS, STORM_GAP_MAX_DAYS) * HOURS_PER_DAY);
 }
 
-// Row at the centre of the storm wave. Sweeps from above the north edge to below the south edge.
-storm_front :: () -> float
+// A storm has three phases: the head sweeps north to south (STORM_APPROACH_HOURS), the whole map stays engulfed
+// (STORM_ENGULF_HOURS), then the tail sweeps out the same way at the same speed.
+storm_total_hours :: () -> float { return 2 * STORM_APPROACH_HOURS + STORM_ENGULF_HOURS; }
+
+// Rows covered by the storm right now: tail <= row < head (rows from the north edge, may run past the map).
+storm_band :: () -> tail: float, head: float
 {
-    progress := 1 - isl.storm_timer / STORM_HOURS;
-    return progress * (MAP_SIZE + STORM_WAVE_ROWS) - STORM_WAVE_ROWS / 2.0;
+    e := storm_total_hours() - isl.storm_timer;  // hours since the storm began
+    speed := MAP_SIZE / STORM_APPROACH_HOURS;
+    return (e - STORM_APPROACH_HOURS - STORM_ENGULF_HOURS) * speed, e * speed;
 }
 
 in_wave :: (y: int) -> bool
 {
-    return isl.storm_on && abs(y + 0.5 - storm_front()) < STORM_WAVE_ROWS / 2.0;
+    if !isl.storm_on return false;
+    tail, head := storm_band();
+    return y + 0.5 >= tail && y + 0.5 < head;
 }
 
 // Tier actually hitting a tile right now (0 outside the wave).
@@ -317,7 +344,8 @@ storm_tick :: ()
     if isl.storm_timer <= 0
     {
         isl.storm_on = !isl.storm_on;
-        isl.storm_timer = ifx isl.storm_on then cast(float) STORM_HOURS else storm_gap_hours();
+        isl.storm_timer = ifx isl.storm_on then storm_total_hours() else storm_gap_hours();
+        if !isl.storm_on storm_regrowth();
     }
     if !isl.storm_on return;
     storm_hit();
@@ -331,18 +359,17 @@ storm_tick :: ()
 // Per-tick storm effects on buildings under the wave: damage, repairs, crop loss.
 storm_hit :: ()
 {
-    hours_under_wave := cast(float) STORM_HOURS * STORM_WAVE_ROWS / (MAP_SIZE + STORM_WAVE_ROWS);
+    hours_under_wave := STORM_APPROACH_HOURS + STORM_ENGULF_HOURS;  // every tile is covered this long
     for * b, bi: isl.buildings
     {
-        if !b.alive || !b.built || !in_wave(b.y) continue;
+        if !b.alive || !in_wave(b.y) continue;  // construction sites and teardowns are hit too
         if b.kind == .DOCK { boat_storm(b, hours_under_wave); continue; }
         i := ti(b.x, b.y);
-        if b.kind == .FARM && crop_mult(isl.tier[i]) == 0 b.progress = 0;
+        if b.kind == .FIELD && isl.intensity[i] > 0.001 b.progress = 0;  // any wind destroys ungathered crops: sow again
         if bdef(b).max_hp <= 0 continue;
-        if bdef(b).wall_tier > 0 && storm_tier(i) <= bdef(b).wall_tier continue;  // walls withstand what they protect against
         b.hp -= isl.intensity[i] * STORM_DMG / hours_under_wave / TICKS_PER_HOUR * mod(.STORM_DMG_MULT);
-        if b.hp <= 0 { destroy_building(bi); continue; }
-        if !b.repairing && b.hp < bdef(b).max_hp * REPAIR_AT
+        if b.hp <= 0 { wreck_building(bi); continue; }
+        if b.built && !b.repairing && !b.demolishing && b.hp < bdef(b).max_hp * REPAIR_AT  // sites are not repaired
         {
             b.repairing = true;
             b.need = bdef(b).repair_cost;
@@ -471,7 +498,6 @@ can_place :: (kind: Bld, x: int, y: int) -> bool
     if kind == .WINDBREAK && mod(.WINDBREAK) < 1 return false;
     if isl.bld[i] >= 0 return wall_upgrade(kind, i);
     t := isl.tiles[i];
-    if d.needs_tile == .FERTILE && t != .FERTILE return false;
     if t != .GROUND && t != .FERTILE return false;
     if kind == .QUARRY
     {
@@ -491,6 +517,7 @@ place_building :: (kind: Bld, x: int, y: int) -> *Building
     b.need = bld_defs[kind].cost;
     b.work_left = bld_defs[kind].build_hours;
     isl.bld[ti(x, y)] = isl.buildings.count;
+    isl.sapling[ti(x, y)] = 0;  // building clears a sapling
     array_add(*isl.buildings, b);
     return *isl.buildings[isl.buildings.count - 1];
 }
@@ -523,7 +550,7 @@ finish_building :: (b: *Building)
     b.repairing = false;
     b.hp = ifx b.kind == .DOCK then BOAT_HP else bdef(b).max_hp;
     b.work_left = 0;
-    if bdef(b).wall_tier > 0 storm_update();  // new cover applies right away
+    storm_update();  // its shelter applies right away
 }
 
 destroy_building :: (bi: int)
@@ -537,7 +564,7 @@ destroy_building :: (bi: int)
         if it.post == bi it.post = -1;
     }
     b.staff, b.want = 0, 0;
-    if bdef(b).wall_tier > 0 storm_update();  // its cover is gone
+    storm_update();  // its shelter is gone
 }
 
 housing :: () -> int
@@ -550,7 +577,7 @@ housing :: () -> int
 storage_total :: (r: Res) -> int
 {
     t := 0;
-    for isl.buildings if it.alive && it.built && bld_defs[it.kind].role == .STORAGE t += it.stock[r];
+    for isl.buildings if it.alive && it.built && !it.demolishing && bld_defs[it.kind].role == .STORAGE t += it.stock[r];
     return t;
 }
 
@@ -560,7 +587,7 @@ storage_take :: (r: Res, n: int) -> int
     taken := 0;
     for * isl.buildings
     {
-        if !it.alive || !it.built || bld_defs[it.kind].role != .STORAGE continue;
+        if !it.alive || !it.built || it.demolishing || bld_defs[it.kind].role != .STORAGE continue;
         t := min(n - taken, it.stock[r]);
         it.stock[r] -= t;
         taken += t;
@@ -576,9 +603,9 @@ has_inputs :: (b: *Building) -> bool
 
 can_operate :: (b: *Building) -> bool
 {
-    if !b.built || stock_sum(b.stock) >= BUFFER_CAP return false;
+    if !b.built || b.demolishing || stock_sum(b.stock) >= BUFFER_CAP return false;
     if bdef(b).role == .GATHER || bdef(b).role == .SCOUT return !b.depleted;
-    if bdef(b).role == .FARM return true;
+    if bdef(b).role == .FARM return farm_pick(b, ti(b.x, b.y)) >= 0;
     if bdef(b).role == .PROCESS return has_inputs(b) && !at_limit(b);
     return false;
 }
@@ -619,7 +646,7 @@ nearest_storage :: (r: Res, r_any := false) -> int, int
     best, best_d := -1, 0;
     for * isl.buildings
     {
-        if !it.alive || !it.built || bdef(it).role != .STORAGE continue;
+        if !it.alive || !it.built || it.demolishing || bdef(it).role != .STORAGE continue;
         if !r_any && it.stock[r] - it.reserved[r] <= 0 continue;
         s := stand_tile(ti(it.x, it.y));
         if s < 0 continue;
@@ -659,6 +686,7 @@ find_job :: (w: *Worker) -> bool
         if s < 0 continue;
         base := b.priority * PRIORITY_WEIGHT - isl.dist[s];
         d := bdef(b);
+        if b.demolishing { if b.builders == 0 offer(.{kind=.BUILD, b=bi}, base); continue; }
 
         if !b.built || b.repairing
         {
@@ -679,7 +707,7 @@ find_job :: (w: *Worker) -> bool
         if d.role != .STORAGE && d.role != .NONE && d.slots == 0 && b.operators == 0 && can_operate(b)
             offer(.{kind=.OPERATE, b=bi}, base);
 
-        if d.role != .STORAGE  for r: 0..RES_COUNT-1
+        if d.role != .STORAGE && b.kind != .RUBBLE  for r: 0..RES_COUNT-1  // rubble salvage waits for demolition
         {
             avail := b.stock[r] - b.reserved[r];
             if avail <= 0 continue;
@@ -776,8 +804,62 @@ deliver :: (w: *Worker, b: *Building)
     else if bdef(b).role == .PROCESS && bdef(b).input[r] > 0 { b.input[r] += w.carry; w.carry = 0; }
 }
 
+// Hours until the storm head reaches row y (<= 0: it's there).
+storm_eta :: (y: int) -> float
+{
+    speed := MAP_SIZE / STORM_APPROACH_HOURS;
+    if !isl.storm_on return isl.storm_timer + (y + 0.5) / speed;
+    tail, head := storm_band();
+    return (y + 0.5 - head) / speed;
+}
+
+sheltered :: (w: *Worker) -> bool { return w.job.kind == .SHELTER && w.job.stage == 1 && w.job.b >= 0; }
+
+// Storm near: drop everything and walk to the nearest home (house or dock). Stay inside until the storm ends.
+// Caught outside longer than STORM_EXPOSE_HOURS: slowed for STORM_SLOW_HOURS. Returns true if the worker skips this tick.
+worker_storm :: (w: *Worker) -> bool
+{
+    hour := 1.0 / TICKS_PER_HOUR;
+    hiding := w.job.kind == .SHELTER;
+    hide := ifx isl.storm_on && hiding then true else storm_eta(w.tile / MAP_SIZE) < STORM_HIDE_LEAD_HOURS;
+    if hide && !hiding
+    {
+        release_job(w);
+        bfs(w.tile);
+        home, home_s := -1, -1;
+        for * isl.buildings
+        {
+            if !it.alive || !it.built || bdef(it).housing == 0 continue;
+            inside := 0;  // homes hold as many groups as their housing
+            for o: isl.workers if o.job.kind == .SHELTER && o.job.b == it_index inside += 1;
+            if inside >= bdef(it).housing continue;
+            s := stand_tile(ti(it.x, it.y));
+            if s >= 0 && (home_s < 0 || isl.dist[s] < isl.dist[home_s]) { home = it_index; home_s = s; }
+        }
+        w.job = .{kind = .SHELTER, b = home};
+        if home >= 0 set_path(w, home_s);
+    }
+    if !hide && hiding release_job(w);  // storm over: back to work
+
+    if in_wave(w.tile / MAP_SIZE) && isl.intensity[w.tile] > 0.001 && !sheltered(w)
+    {
+        w.exposed += hour;
+        if w.exposed > STORM_EXPOSE_HOURS w.slow = STORM_SLOW_HOURS;
+    }
+    else w.exposed = 0;
+
+    if w.slow <= 0 return false;
+    w.slow -= hour;
+    w.slow_acc += STORM_SLOW_SPEED;
+    if w.slow_acc < 1 return true;
+    w.slow_acc -= 1;
+    return false;
+}
+
 worker_update :: (w: *Worker)
 {
+    if worker_storm(w) return;
+
     // Walking
     if w.path_i < w.path.count
     {
@@ -806,6 +888,7 @@ worker_update :: (w: *Worker)
         if !ok w.idle = IDLE_RETRY_HOURS;
         return;
     }
+    if j.kind == .SHELTER { j.stage = 1; return; }  // reached home (or nowhere to go): wait out the storm
 
     b := *isl.buildings[j.b];
     if j.kind == .HAUL
@@ -831,7 +914,7 @@ worker_update :: (w: *Worker)
         b.work_left -= 1.0 / TICKS_PER_HOUR;
         if b.work_left <= 0
         {
-            finish_building(b);
+            if b.demolishing finish_demolish(j.b); else finish_building(b);
             release_job(w);
         }
     }
@@ -864,7 +947,7 @@ operate :: (w: *Worker, b: *Building)
                 i := ti(x, y);
                 if isl.tiles[i] != d.gather || isl.amount[i] <= 0 || refused(i) continue;
                 if d.gather == .TREE && !isl.chop[i] continue;
-                if d.gather == .TREE && tree_taken(i) { taken = true; continue; }
+                if d.gather == .TREE && tile_taken(i) { taken = true; continue; }
                 s := stand_tile(i, true);
                 if s >= 0 && (best_s < 0 || isl.dist[s] < isl.dist[best_s]) { best = i; best_s = s; }
             }
@@ -903,12 +986,33 @@ operate :: (w: *Worker, b: *Building)
     }
     else if d.role == .FARM
     {
-        if !can_operate(b) { release_job(w); return; }
-        b.progress += hour * crop_mult(storm_tier(ti(b.x, b.y)));
-        if b.progress >= FARM_GROW_HOURS
+        if j.stage == 0  // pick the nearest field in range to sow (empty) or harvest (ripe)
         {
-            b.progress = 0;
-            b.stock[Res.FOOD] += FARM_YIELD;
+            if !can_operate(b) { release_job(w); return; }
+            bfs(w.tile);
+            f := farm_pick(b, w.tile, reach = true);
+            if f < 0 { release_job(w); return; }
+            j.tile = f;
+            j.timer = 0;
+            j.stage = 1;
+            set_path(w, f);
+        }
+        else if j.stage == 1  // on the field
+        {
+            j.timer += hour;
+            if j.timer < FIELD_WORK_HOURS return;
+            j.stage = 0;
+            fi := isl.bld[j.tile];
+            if fi < 0 || isl.buildings[fi].kind != .FIELD return;  // field gone: pick another
+            fb := *isl.buildings[fi];
+            if fb.progress >= FARM_GROW_HOURS  // harvest, carry it to the farm
+            {
+                fb.progress = 0;
+                w.carry = cast(int)(ifx isl.tiles[j.tile] == .FERTILE then FIELD_FERTILE_YIELD else FIELD_YIELD);
+                w.carry_res = .FOOD;
+                if !path_to_building(w, j.b) release_job(w);
+            }
+            else if fb.progress <= 0 fb.progress = 0.001;  // sown: grows on its own (island_hour)
         }
     }
     else if d.role == .PROCESS
@@ -958,8 +1062,32 @@ operate :: (w: *Worker, b: *Building)
     }
 }
 
-// Another worker is already walking to or chopping this tree (one group per tree).
-tree_taken :: (i: int) -> bool
+// Fields: progress 0 = empty (needs sowing), growing in between, >= FARM_GROW_HOURS = ripe (needs harvest).
+// Nearest field within farm b's radius that needs a farmer and isn't claimed. reach: only fields reachable per the last bfs.
+farm_pick :: (b: *Building, from: int, reach := false) -> int
+{
+    r := bdef(b).radius;
+    fx, fy := from % MAP_SIZE, from / MAP_SIZE;
+    best, best_d := -1, 0;
+    for y: b.y-r..b.y+r  for x: b.x-r..b.x+r
+    {
+        if !in_map(x, y) continue;
+        i := ti(x, y);
+        fi := isl.bld[i];
+        if fi < 0 continue;
+        f := *isl.buildings[fi];
+        if f.kind != .FIELD || !f.built || refused(i) continue;
+        if f.progress > 0 && f.progress < FARM_GROW_HOURS continue;  // growing
+        if tile_taken(i) || (reach && isl.dist[i] < 0) continue;
+        dd := abs(x - fx) + abs(y - fy);
+        if f.progress >= FARM_GROW_HOURS dd -= 100;  // harvest before sowing
+        if best < 0 || dd < best_d { best = i; best_d = dd; }
+    }
+    return best;
+}
+
+// Another worker is already walking to or working this tile (one group per tree / field).
+tile_taken :: (i: int) -> bool
 {
     for isl.workers if it.job.kind == .OPERATE && it.job.stage == 1 && it.job.tile == i return true;
     return false;
@@ -986,10 +1114,42 @@ island_tick :: ()
     if isl.ticks % (TICKS_PER_HOUR * HOURS_PER_DAY) == 0 island_day();
 }
 
+// When a storm ends, empty ground may sprout a sapling or turn fertile.
+storm_regrowth :: ()
+{
+    for i: 0..N-1
+    {
+        if isl.tiles[i] != .GROUND || isl.bld[i] >= 0 || isl.sapling[i] > 0 continue;
+        r := rand_float();
+        if r < SAPLING_CHANCE isl.sapling[i] = 0.001;
+        else if r < SAPLING_CHANCE + FERTILE_CHANCE isl.tiles[i] = .FERTILE;
+    }
+}
+
+// Saplings grow hourly; one that is built over or no longer on plain ground is gone. Grown ones become trees.
+saplings_grow :: ()
+{
+    for i: 0..N-1
+    {
+        if isl.sapling[i] <= 0 continue;
+        if isl.tiles[i] != .GROUND || isl.bld[i] >= 0 { isl.sapling[i] = 0; continue; }
+        isl.sapling[i] += 1;
+        if isl.sapling[i] < SAPLING_GROW_HOURS continue;
+        isl.sapling[i] = 0;
+        isl.tiles[i] = .TREE;
+        isl.amount[i] = isl.biome.wood_per_tree;
+        isl.chop[i] = false;
+    }
+}
+
 island_hour :: ()
 {
+    saplings_grow();  // before storm_update: new trees give shelter
     storm_update();
     fill_slots();
+    for * isl.buildings  // sown fields grow on their own, slower in storm
+        if it.alive && it.kind == .FIELD && it.progress > 0 && it.progress < FARM_GROW_HOURS
+            it.progress += crop_mult(storm_tier(ti(it.x, it.y)));
     if isl.forced isl.grace -= 1;
 }
 
@@ -1052,11 +1212,66 @@ demolish_refund :: (b: *Building) -> Stock
     return s;
 }
 
+wreck_fx: [..]int;  // tiles where a building was just wrecked; the UI turns them into dust bursts (not saved)
+
+// Storm destroyed it: it becomes rubble holding RUBBLE_SALVAGE % of its build cost, cleared by demolishing
+// (which takes as long as the building took to build). Anything it stored is lost.
+wreck_building :: (bi: int)
+{
+    b := *isl.buildings[bi];
+    for * isl.workers
+    {
+        if it.job.b == bi || it.job.src == bi release_job(it);
+        if it.post == bi it.post = -1;
+    }
+    salvage: Stock;
+    for bdef(b).cost salvage[it_index] = (ifx b.built then it else it - b.need[it_index]) * RUBBLE_SALVAGE / 100;  // site: of what was delivered; rounds down
+    clear_hours := ifx b.built then bdef(b).build_hours else bdef(b).build_hours - b.work_left;  // site: time spent on it
+    empty: Stock;
+    b.was = b.kind;
+    b.kind = .RUBBLE;
+    b.built, b.repairing, b.demolishing = true, false, false;
+    b.hp, b.work_left = 0, 0;
+    b.progress = max(clear_hours, 0.1);  // rubble: hours to clear it
+    b.stock = salvage;
+    b.input, b.need, b.reserved, b.incoming = empty, empty, empty, empty;
+    b.staff, b.want, b.operators, b.builders = 0, 0, 0, 0;
+    array_add(*wreck_fx, ti(b.x, b.y));
+    storm_update();  // its shelter is gone
+}
+
+// Teardown time: as long as the building took to build (rubble: as long as the wrecked building or site took).
+demolish_hours :: (b: *Building) -> float
+{
+    return ifx b.kind == .RUBBLE then b.progress else bdef(b).build_hours;
+}
+
+// Order a teardown: workers and deliveries are released, and a builder works for as long as the building took
+// to build (an unfinished one: as long as was already spent on it). The refund is held in stock until then.
 cmd_demolish :: (bi: int)
 {
     b := *isl.buildings[bi];
-    if b.kind == .DOCK return;
+    if b.kind == .DOCK || b.demolishing return;
     refund := demolish_refund(b);
+    hours := ifx b.built then demolish_hours(b) else bdef(b).build_hours - b.work_left;
+    for * isl.workers
+    {
+        if it.job.b == bi || it.job.src == bi release_job(it);
+        if it.post == bi { it.post = -1; }
+    }
+    b.staff, b.want = 0, 0;
+    b.demolishing = true;
+    b.repairing = false;
+    b.stock = refund;
+    empty: Stock;
+    b.input, b.need, b.reserved, b.incoming = empty, empty, empty, empty;
+    b.work_left = max(hours, 0.1);
+}
+
+finish_demolish :: (bi: int)
+{
+    b := *isl.buildings[bi];
+    refund := b.stock;
     destroy_building(bi);
 
     // Refund goes straight into the nearest storage (the dock always exists)
