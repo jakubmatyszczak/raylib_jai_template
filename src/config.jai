@@ -37,7 +37,6 @@ STORM_GAP_MAX_DAYS :: 7.0;
 STORM_HOURS      :: 8;      // time for the wave to cross the island north to south
 STORM_WAVE_ROWS  :: 12;     // wave depth in tiles
 TREE_SHIELD      :: 0.08;
-WINDBREAK_SHIELD :: 0.3;
 SHELTER_WINDOW_K :: 6;
 TIER1            :: 1.0;
 TIER2            :: 1.6;
@@ -129,8 +128,14 @@ mod_defaults :: (m: *[MOD_COUNT]float)
 }
 
 // Buildings
-Bld :: enum s32 { DOCK; STOREHOUSE; HOUSE; ROAD; WOODCUTTER; QUARRY; FORAGER; FARM; SAWMILL; WORKSHOP; SHIPWRIGHT; WINDBREAK; CAMP; }
-BLD_COUNT :: 13;
+Bld :: enum s32 { DOCK; STOREHOUSE; HOUSE; ROAD; WOODCUTTER; QUARRY; FORAGER; FARM; SAWMILL; WORKSHOP; SHIPWRIGHT; WINDBREAK; CAMP; WALL; RAMPART; }
+BLD_COUNT :: 15;
+
+// Wall-class buildings (wall_tier > 0): block walking, and cut the storm tier on the tiles behind them (south):
+// a tier T wall lowers the 1st tile behind by T tiers, the 2nd by T-1, ... down to 1.
+// Overlapping cover doesn't add up: the strongest wins. A tile cut below tier 1 gets no wind at all.
+// A wall takes no storm damage from storms up to its own tier. Placing a higher tier on a wall upgrades it in place.
+WALL_MAX_TIER :: 3;
 
 Role :: enum s32 { NONE; STORAGE; GATHER; FARM; PROCESS; SCOUT; }
 
@@ -152,7 +157,7 @@ BldDef :: struct
     slots: int;               // worker posts the player can order filled
     needs_tile: Tile = .GROUND;
     housing: int;
-    shield: float;
+    wall_tier: int;           // wall-class protection level, 0 = not a wall
     repair_cost: Stock;
 }
 
@@ -172,7 +177,9 @@ bld_defs_init :: ()
     d.*[Bld.SAWMILL]    = .{name="Sawmill",    role=.PROCESS, cost=res(wood=15, stone=5), slots=1, input=res(wood=1), output=res(planks=1), work_hours=2, repair_cost=res(wood=3)};
     d.*[Bld.WORKSHOP]   = .{name="Workshop",   role=.PROCESS, cost=res(wood=15, stone=10), slots=1, input=res(wood=1, stone=1), output=res(tools=1), work_hours=3, repair_cost=res(stone=3)};
     d.*[Bld.SHIPWRIGHT] = .{name="Shipwright", role=.PROCESS, cost=res(wood=20, stone=10, planks=10), slots=1, input=res(planks=2, tools=1), output=res(parts=1), work_hours=4, repair_cost=res(planks=3)};
-    d.*[Bld.WINDBREAK]  = .{name="Windbreak",  cost=res(stone=4, planks=4), max_hp=80, shield=WINDBREAK_SHIELD, repair_cost=res(planks=2)};
+    d.*[Bld.WALL]       = .{name="Wall",       wall_tier=1, cost=res(wood=20), build_hours=1, max_hp=120, repair_cost=res(wood=4)};
+    d.*[Bld.WINDBREAK]  = .{name="Windbreak",  wall_tier=2, cost=res(stone=4, planks=8), build_hours=2, max_hp=160, repair_cost=res(planks=2)};
+    d.*[Bld.RAMPART]    = .{name="Rampart",    wall_tier=3, cost=res(stone=12, planks=6, tools=2), build_hours=3, max_hp=250, repair_cost=res(stone=3)};
     d.*[Bld.CAMP]       = .{name="Camp",       role=.SCOUT, cost=res(wood=3), build_hours=1, slots=2, max_hp=40, work_hours=CAMP_SCOUT_HOURS, radius=CAMP_RADIUS, repair_cost=res(wood=1)};
 }
 

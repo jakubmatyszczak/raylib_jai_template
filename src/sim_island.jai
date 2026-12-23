@@ -221,12 +221,40 @@ edge_falloff :: (y: int) -> float
     return lerp(1.0, STORM_MIN_FALLOFF, cast(float) y / (MAP_SIZE - 1));
 }
 
+// Soft shelter from trees (walls use the tier rule in wall_cover instead).
 shield_at :: (i: int) -> float
 {
-    if isl.tiles[i] == .TREE return TREE_SHIELD;
-    b := isl.bld[i];
-    if b >= 0 && isl.buildings[b].built return bld_defs[isl.buildings[b].kind].shield;
-    return 0;
+    return ifx isl.tiles[i] == .TREE then TREE_SHIELD else 0.0;
+}
+
+// Storm tiers cut from tile (x, y) by finished walls north of it: a tier T wall d tiles up cuts T - d + 1. Strongest wins.
+wall_cover :: (x: int, y: int) -> int
+{
+    best := 0;
+    for d: 1..WALL_MAX_TIER
+    {
+        if !in_map(x, y - d) continue;
+        b := isl.bld[ti(x, y - d)];
+        if b < 0 || !isl.buildings[b].built continue;
+        best = max(best, bld_defs[isl.buildings[b].kind].wall_tier - d + 1);
+    }
+    return best;
+}
+
+// Intensity <-> continuous tier (1.0 = TIER1 threshold ...), linear between thresholds, extended past tier 3.
+tier_value :: (v: float) -> float
+{
+    if v < TIER1 return v / TIER1;
+    if v < TIER2 return 1 + (v - TIER1) / (TIER2 - TIER1);
+    if v < TIER3 return 2 + (v - TIER2) / (TIER3 - TIER2);
+    return 3 + (v - TIER3) / (TIER3 - TIER2);
+}
+tier_intensity :: (t: float) -> float
+{
+    if t < 1 return t * TIER1;
+    if t < 2 return TIER1 + (t - 1) * (TIER2 - TIER1);
+    if t < 3 return TIER2 + (t - 2) * (TIER3 - TIER2);
+    return TIER3 + (t - 3) * (TIER3 - TIER2);
 }
 
 storm_update :: ()
@@ -239,8 +267,14 @@ storm_update :: ()
             if in_map(wx, wy) shield += shield_at(ti(wx, wy));
         i := ti(x, y);
         isl.shelter[i] = clamp(shield, 0.0, 1.0);
-        isl.intensity[i] = s * edge_falloff(y) * (1 - isl.shelter[i]);
-        v := isl.intensity[i];
+        v := s * edge_falloff(y) * (1 - isl.shelter[i]);
+        cover := wall_cover(x, y);
+        if cover > 0
+        {
+            t := tier_value(v) - cast(float) cover;
+            v = ifx t < 1 then 0.0 else tier_intensity(t);  // cut below tier 1: no wind at all
+        }
+        isl.intensity[i] = v;
         isl.tier[i] = ifx v >= TIER3 then 3 else ifx v >= TIER2 then 2 else ifx v >= TIER1 then 1 else 0;
     }
 }
@@ -305,6 +339,7 @@ storm_hit :: ()
         i := ti(b.x, b.y);
         if b.kind == .FARM && crop_mult(isl.tier[i]) == 0 b.progress = 0;
         if bdef(b).max_hp <= 0 continue;
+        if bdef(b).wall_tier > 0 && storm_tier(i) <= bdef(b).wall_tier continue;  // walls withstand what they protect against
         b.hp -= isl.intensity[i] * STORM_DMG / hours_under_wave / TICKS_PER_HOUR * mod(.STORM_DMG_MULT);
         if b.hp <= 0 { destroy_building(bi); continue; }
         if !b.repairing && b.hp < bdef(b).max_hp * REPAIR_AT
@@ -342,7 +377,9 @@ refused :: (i: int) -> bool
 passable :: (i: int) -> bool
 {
     t := isl.tiles[i];
-    return t != .WATER && t != .TREE && t != .STONE && !refused(i);
+    if t == .WATER || t == .TREE || t == .STONE || refused(i) return false;
+    b := isl.bld[i];
+    return b < 0 || bld_defs[isl.buildings[b].kind].wall_tier == 0 || !isl.buildings[b].built;  // finished walls block walking
 }
 
 is_road :: (i: int) -> bool
@@ -379,7 +416,8 @@ bfs :: (start: int, seen_only := false)
 }
 
 // Reachable tile to stand on for target (target itself, or a neighbour if adjacent). -1 if none.
-stand_tile :: (target: int, adjacent := false) -> int
+// Adjacent by default so blocking buildings (walls) can still be built, repaired and supplied from next door.
+stand_tile :: (target: int, adjacent := true) -> int
 {
     if isl.dist[target] >= 0 return target;
     if !adjacent return -1;
@@ -429,8 +467,9 @@ can_place :: (kind: Bld, x: int, y: int) -> bool
     if !in_map(x, y) return false;
     i := ti(x, y);
     d := *bld_defs[kind];
-    if isl.bld[i] >= 0 || kind == .DOCK || !visible(i) return false;
+    if kind == .DOCK || !visible(i) return false;
     if kind == .WINDBREAK && mod(.WINDBREAK) < 1 return false;
+    if isl.bld[i] >= 0 return wall_upgrade(kind, i);
     t := isl.tiles[i];
     if d.needs_tile == .FERTILE && t != .FERTILE return false;
     if t != .GROUND && t != .FERTILE return false;
@@ -456,12 +495,35 @@ place_building :: (kind: Bld, x: int, y: int) -> *Building
     return *isl.buildings[isl.buildings.count - 1];
 }
 
+// Placing a higher-tier wall on a lower-tier wall upgrades it in place.
+wall_upgrade :: (kind: Bld, i: int) -> bool
+{
+    old := isl.bld[i];
+    return old >= 0 && bld_defs[kind].wall_tier > bld_defs[isl.buildings[old].kind].wall_tier
+        && bld_defs[isl.buildings[old].kind].wall_tier > 0;
+}
+
+// Rebuilds wall bi as `kind`: pays only the cost difference; the old wall stops protecting until the new one is done.
+upgrade_wall :: (bi: int, kind: Bld)
+{
+    b := *isl.buildings[bi];
+    for * isl.workers if it.job.b == bi || it.job.src == bi release_job(it);
+    old_cost := bdef(b).cost;
+    b.kind = kind;
+    b.built, b.repairing = false, false;
+    b.hp = bdef(b).max_hp;
+    b.work_left = bdef(b).build_hours;
+    for bdef(b).cost b.need[it_index] = max(0, it - old_cost[it_index]);
+    storm_update();
+}
+
 finish_building :: (b: *Building)
 {
     b.built = true;
     b.repairing = false;
     b.hp = ifx b.kind == .DOCK then BOAT_HP else bdef(b).max_hp;
     b.work_left = 0;
+    if bdef(b).wall_tier > 0 storm_update();  // new cover applies right away
 }
 
 destroy_building :: (bi: int)
@@ -475,6 +537,7 @@ destroy_building :: (bi: int)
         if it.post == bi it.post = -1;
     }
     b.staff, b.want = 0, 0;
+    if bdef(b).wall_tier > 0 storm_update();  // its cover is gone
 }
 
 housing :: () -> int
@@ -975,7 +1038,8 @@ island_day :: ()
 cmd_place :: (kind: Bld, x: int, y: int) -> bool
 {
     if !can_place(kind, x, y) return false;
-    place_building(kind, x, y);
+    if isl.bld[ti(x, y)] >= 0 upgrade_wall(isl.bld[ti(x, y)], kind);
+    else place_building(kind, x, y);
     return true;
 }
 

@@ -24,6 +24,8 @@ BLD_COLORS :: rl.Color.[
     .{170, 70, 170, 255},  // shipwright
     .{205, 195, 165, 255}, // windbreak
     .{200, 175, 120, 255}, // camp (tent canvas)
+    .{135, 100, 60, 255},  // wall (wood palisade)
+    .{140, 140, 145, 255}, // rampart (stone)
 ];
 
 TIER_COLORS :: rl.Color.[.{0, 0, 0, 0}, .{240, 220, 60, 90}, .{240, 130, 40, 120}, .{220, 30, 30, 150}];
@@ -159,17 +161,26 @@ mouse_tile :: () -> int, int
 // show wind strength, their curves show the wind bending around obstacles. Presentation only, not used by the sim.
 
 WIND_PARTICLES  :: 1500;
-WIND_TRAIL      :: 16;     // stored trail points per particle
-WIND_STEP       :: 0.06;   // seconds between trail points
+WIND_TRAIL      :: 32;     // stored trail points per particle
+WIND_STEP       :: 0.03;   // seconds between trail points (short = rounder curves)
+WIND_TURN_RATE  :: 3.0;    // how fast a stroke turns toward the wind (lower = wider, smoother curves)
 WIND_SPEED      :: 2.4;    // tiles per second per unit of storm intensity
 WIND_MIN_SPEED  :: 0.3;    // so calm areas still show direction
-WIND_BEND       :: 2.5;    // how strongly the flow turns away from obstacles ahead
+WIND_BEND       :: 1.5;    // how strongly the flow turns away from obstacles ahead
+WIND_LOOK_ROWS  :: 1;      // rows ahead the flow sees obstacles (more = turns earlier)
+WIND_MAX_TURN   :: 3.0;    // sharpest flow turn, sideways per 1 forward (3 = ~72 deg)
+WIND_DODGE_AHEAD:: 0.8;    // tiles ahead a particle checks for an obstacle
+WIND_DODGE_SIDE :: .35;    // sideways speed while dodging (higher = harder swerve)
+WIND_DODGE_FWD  :: 1.;   // forward speed kept while dodging
+WIND_SHELTER_MIN:: 0.02;   // below this wind a trail counts as sheltered...
+WIND_SHELTER_ALPHA :: 0.2; // ...and is drawn this faint
 WIND_CALM_ALPHA :: 0.6;    // brightness outside the storm band (forecast)
 WIND_Y          :: 0.08;   // trail height above the ground
 
 Wind_Particle :: struct
 {
     pos: Vector2;                  // map XZ
+    dir: Vector2;                  // current heading (unit), eases toward the wind
     trail: [WIND_TRAIL]Vector2;    // ring buffer, newest at head
     head, count: int;
     t, life: float;                // age and lifespan, seconds
@@ -198,7 +209,7 @@ wind_block :: (i: int) -> float
     if b >= 0
     {
         k := isl.buildings[b].kind;
-        if k == .WINDBREAK v = 1;
+        if bld_defs[k].wall_tier > 0 v = 1;
         else if k != .ROAD && k != .FARM v = max(v, 0.5);
     }
     return v;
@@ -221,14 +232,17 @@ wind_update_field :: ()
     }
     S :: (x: int, y: int) -> float #expand { return ifx in_map(x, y) then `blk[ti(x, y)] else 0.0; }
 
-    // Wind blows +Z (storm travel). It turns away from the side with more obstacles just downstream.
+    // Wind blows +Z (storm travel). It turns away from the side with more obstacles downstream (3 rows, nearer counts more).
     for y: 0..MAP_SIZE-1  for x: 0..MAP_SIZE-1
     {
-        ahead := (S(x + 1, y + 1) + S(x + 1, y + 2)) - (S(x - 1, y + 1) + S(x - 1, y + 2));
-        dir := Vector2.{clamp(-ahead * WIND_BEND * 0.5, -1.5, 1.5), 1};
+        ahead := 0.0;
+        for d: 1..WIND_LOOK_ROWS ahead += (S(x + 1, y + d) - S(x - 1, y + d)) / cast(float) d;
+        dir := Vector2.{clamp(-ahead * WIND_BEND * 0.5, -WIND_MAX_TURN, WIND_MAX_TURN), 1};
         wind[ti(x, y)] = dir * (isl.intensity[ti(x, y)] / length(dir));
     }
 }
+
+blocked_at :: (x: int, z: int) -> bool { return in_map(x, z) && wind_block(ti(x, z)) >= 0.5; }
 
 // Bilinear sample between tile centers.
 wind_at :: (p: Vector2) -> Vector2
@@ -248,11 +262,14 @@ wind_respawn :: (p: *Wind_Particle)
     for 1..8
     {
         p.pos = .{wind_rand() * MAP_SIZE, wind_rand() * MAP_SIZE};
-        if visible(ti(cast(int) p.pos.x, cast(int) p.pos.y)) break;
+        x, z := cast(int) p.pos.x, cast(int) p.pos.y;
+        if visible(ti(x, z)) && !blocked_at(x, z) break;
     }
     p.t, p.life, p.step = 0, 1.5 + 2.5 * wind_rand(), 0;
     p.head, p.count = 0, 1;
     p.trail[0] = p.pos;
+    w := wind_at(p.pos);
+    p.dir = ifx length(w) > 0.0001 then w / length(w) else Vector2.{0, 1};
 }
 
 draw_wind :: (dt: float)
@@ -261,10 +278,34 @@ draw_wind :: (dt: float)
     for * p: wind_p
     {
         p.t += dt;
-        if p.t >= p.life || p.pos.x < 0 || p.pos.y < 0 || p.pos.x >= MAP_SIZE || p.pos.y >= MAP_SIZE wind_respawn(p);
+        out := p.pos.x < 0 || p.pos.y < 0 || p.pos.x >= MAP_SIZE || p.pos.y >= MAP_SIZE;
+        if p.t >= p.life || out wind_respawn(p);
         v := wind_at(p.pos);
         m := length(v);
-        if m > 0.0001 p.pos += v * (WIND_SPEED * (WIND_MIN_SPEED + m) / m * dt);
+        if m < 0.0001 { v = .{0, 0.0001}; m = 0.0001; }  // dead calm (sheltered): drift downwind at minimum speed
+        {
+            // Look ahead: if an obstacle is coming up, swerve hard to its free side (away from its center by default)
+            ahead := p.pos + v * (WIND_DODGE_AHEAD / m);
+            ax, az := cast(int) floor(ahead.x), cast(int) floor(ahead.y);
+            if blocked_at(ax, az)
+            {
+                side := ifx p.pos.x < cast(float) ax + 0.5 then -1 else 1;
+                if blocked_at(ax + side, az) side = -side;
+                v = Vector2.{cast(float) side * m * WIND_DODGE_SIDE, v.y * WIND_DODGE_FWD};
+                m = length(v);
+            }
+            // Inertia: heading eases toward the wind instead of snapping, so strokes curve smoothly
+            k := 1 - exp(-WIND_TURN_RATE * dt);
+            h := p.dir + (v / m - p.dir) * k;
+            hl := length(h);
+            if hl > 0.0001 p.dir = h / hl;
+            // Never enter an obstacle: slide along it (keep only the free axis), or wait if both are blocked
+            d := p.dir * (WIND_SPEED * (WIND_MIN_SPEED + m) * dt);
+            B :: (q: Vector2) -> bool { return blocked_at(cast(int) floor(q.x), cast(int) floor(q.y)); }
+            if !B(p.pos + d)                      p.pos += d;
+            else if !B(p.pos + Vector2.{d.x, 0})  p.pos.x += d.x;
+            else if !B(p.pos + Vector2.{0, d.y})  p.pos.y += d.y;
+        }
         p.step += dt;
         if p.step >= WIND_STEP
         {
@@ -283,7 +324,8 @@ draw_wind :: (dt: float)
             tx, tz := cast(int) floor(prev.x), cast(int) floor(prev.y);
             if in_map(tx, tz) && visible(ti(tx, tz))
             {
-                strength := clamp(0.5 + length(wind_at(prev)) / TIER2, 0.0, 1.0);
+                ws := length(wind_at(prev));
+                strength := ifx ws < WIND_SHELTER_MIN then WIND_SHELTER_ALPHA else clamp(0.5 + ws / TIER2, 0.0, 1.0);  // sheltered: faint
                 band := ifx in_wave(tz) then 1.0 else WIND_CALM_ALPHA;
                 a := strength * band * life_a * (1 - cast(float) k / WIND_TRAIL);
                 if a > 0.02 rl.DrawLine3D(.{prev.x, WIND_Y, prev.y}, .{q.x, WIND_Y, q.y}, .{255, 255, 255, cast(u8)(a * 255)});
@@ -443,7 +485,7 @@ world_click :: ()
     }
     if g.tool >= 0
     {
-        paint := g.tool == xx Bld.ROAD && rl.IsMouseButtonDown(.LEFT);
+        paint := (g.tool == xx Bld.ROAD || bld_defs[g.tool].wall_tier > 0) && rl.IsMouseButtonDown(.LEFT);  // drag to lay lines
         if g.clicked || paint cmd_place(cast(Bld) g.tool, x, y);
         return;
     }
@@ -559,6 +601,29 @@ box :: (x: float, y: float, z: float, w: float, h: float, d: float, col: rl.Colo
     rl.rlEnd();
 }
 
+// Box rotated about Y: centred on (x, z), standing on y, `len` along unit direction a (XZ), `wid` across, h up.
+// Same sun shading as box(), interpolated for the face's direction.
+obox :: (x: float, y: float, z: float, a: Vector2, len: float, wid: float, h: float, col: rl.Color)
+{
+    A := Vector3.{a.x, 0, a.y};
+    S := Vector3.{a.y, 0, -a.x};  // perpendicular, chosen so A x S points up
+    hl, hw, hh := len / 2, wid / 2, h / 2;
+    c := Vector3.{x, y + hh, z};
+    side :: (n: Vector3, extent: float, half_other: float) #expand
+    {
+        u := Vector3.{n.z, 0, -n.x} * half_other;  // u x up = n: outward facing
+        quad(c + n * extent, u, .{0, hh, 0}, shade(col, 0.7 + 0.15 * n.z + 0.05 * n.x));
+    }
+    rl.rlCheckRenderBatchLimit(20);
+    rl.rlBegin(rl.RL_QUADS);
+    quad(.{x, y + h, z}, A * hl, S * hw, col);
+    side(A, hl, hw);
+    side(.{-A.x, 0, -A.z}, hl, hw);
+    side(S, hw, hl);
+    side(.{-S.x, 0, -S.z}, hw, hl);
+    rl.rlEnd();
+}
+
 // Gable roof: eaves at y, ridge along X at y + h.
 roof :: (x: float, y: float, z: float, w: float, h: float, d: float, col: rl.Color)
 {
@@ -610,26 +675,8 @@ storm_presence :: (z: float) -> float
 // Ground tints that blend across tile edges: storm band shadow (slides with the front) and red wind damage (F2).
 draw_smooth_overlays :: ()
 {
-    CN :: MAP_SIZE + 1;  // corners per side
-
-    // Red: per-tile alpha, averaged to corners. Water and fog count as 0, so tints fade out at coasts and fog edges.
-    red_c: [] float;
-    if g.show_wind
-    {
-        red := NewArray(N, float,, allocator = temp);
-        for i: 0..N-1
-        {
-            v := isl.intensity[i];
-            if isl.tiles[i] != .WATER && visible(i) && v > 0.001 red[i] = 0.25 + 0.5 * clamp(v / TIER3, 0.0, 1.0);
-        }
-        red_c = NewArray(CN * CN, float,, allocator = temp);
-        for cz: 0..MAP_SIZE  for cx: 0..MAP_SIZE
-        {
-            s := 0.0;
-            for oz: cz-1..cz  for ox: cx-1..cx  if in_map(ox, oz) s += red[ti(ox, oz)];
-            red_c[cz * CN + cx] = s / 4;
-        }
-    }
+    // Red (F2): flat per tile, not blended, so a sheltered tile stands out from its neighbours.
+    // Alpha is linear in tiers (0.25 at no tier .. 0.75 at tier 3): a wall cutting one tier is one clear step lighter.
 
     // Storm band shadow per corner row
     SH :: (z: int) -> float { return storm_presence(cast(float) z) * 0.43; }
@@ -641,12 +688,23 @@ draw_smooth_overlays :: ()
         y := tile_top(i);
         s0, s1 := SH(z), SH(z + 1);
         if s0 > 0.004 || s1 > 0.004 tile_quad_corners(i, y + 0.02, .{0, 0, 15, 255}, s0, s0, s1, s1);
-        if red_c.count
+        v := isl.intensity[i];
+        if g.show_wind && v > 0.001
         {
-            a00, a10 := red_c[z * CN + x], red_c[z * CN + x + 1];
-            a01, a11 := red_c[(z + 1) * CN + x], red_c[(z + 1) * CN + x + 1];
-            if a00 + a10 + a11 + a01 > 0.016 tile_quad_corners(i, y + 0.03, .{220, 30, 30, 255}, a00, a10, a11, a01);
+            a := 0.25 + 0.5 * clamp(tier_value(v) / 3, 0.0, 1.0);
+            tile_quad_corners(i, y + 0.03, .{220, 30, 30, 255}, a, a, a, a);
         }
+    }
+}
+
+// Tints the tiles a tier `tier` wall at (x, y) covers: 1st tile behind (south) cuts `tier`, then one less per tile.
+draw_cover :: (x: int, y: int, tier: int)
+{
+    for d: 1..tier
+    {
+        if !in_map(x, y + d) continue;
+        i := ti(x, y + d);
+        tile_quad(i, tile_top(i) + 0.05, .{80, 200, 255, cast(u8)(50 + 45 * (tier - d + 1))});
     }
 }
 
@@ -877,6 +935,18 @@ draw_world :: ()
     draw_dust(time);
     if g.show_wind draw_wind(dt);
 
+    // Wall cover preview: tiles the selected / about-to-be-placed wall protects; stronger tint = more tiers cut
+    if g.selected >= 0
+    {
+        b := *isl.buildings[g.selected];
+        if bdef(b).wall_tier > 0 draw_cover(b.x, b.y, bdef(b).wall_tier);
+    }
+    if g.tool >= 0 && g.tool < BLD_COUNT && bld_defs[g.tool].wall_tier > 0 && !g.over_ui
+    {
+        x, y := mouse_tile();
+        if in_map(x, y) draw_cover(x, y, bld_defs[g.tool].wall_tier);
+    }
+
     if g.tool >= 0 && !g.over_ui
     {
         x, y := mouse_tile();
@@ -986,10 +1056,29 @@ draw_building :: (b: *Building, bi: int)
             box(cx - 0.15, 0, cz - 0.15, 0.55, 0.45, 0.6, col);
             roof(cx - 0.15, 0.45, cz - 0.15, 0.63, 0.25, 0.7, .{110, 45, 110, 255});
             box(cx + 0.32, 0, cz - 0.15, 0.22, 0.2, 0.6, .{120, 80, 45, 255});  // hull on the slip
-        case .WINDBREAK;
-            box(cx, 0, cz, 1, 0.95, 0.16, col);
-            box(cx - 0.45, 0, cz, 0.1, 1.05, 0.2, COL_WOOD);
-            box(cx + 0.45, 0, cz, 0.1, 1.05, 0.2, COL_WOOD);
+        case .WALL; #through;
+        case .WINDBREAK; #through;
+        case .RAMPART;
+            // Post with arms reaching to neighbouring wall-class tiles (sides and diagonals), so runs join up, also
+            // across tiers. Taller and thicker per tier. A lone wall runs east-west. Diagonal arms reach the shared
+            // corner, where the neighbour's arm meets them.
+            T := cast(float) d.wall_tier;
+            h, wd := 0.45 + 0.2 * T, 0.22 + 0.05 * T;
+            box(cx, 0, cz, wd + 0.08, h + 0.1, wd + 0.08, shade(col, 0.95));
+            arms := 0;
+            for oy: -1..1  for ox: -1..1
+            {
+                if ox == 0 && oy == 0 continue;
+                nx, ny := b.x + ox, b.y + oy;
+                if !in_map(nx, ny) continue;
+                nb := isl.bld[ti(nx, ny)];
+                if nb < 0 || bld_defs[isl.buildings[nb].kind].wall_tier == 0 continue;
+                reach := ifx ox != 0 && oy != 0 then 0.7071 else 0.5;  // center to tile edge or corner
+                dir := Vector2.{cast(float) ox, cast(float) oy} * (1 / length(Vector2.{cast(float) ox, cast(float) oy}));
+                obox(cx + dir.x * reach / 2, 0, cz + dir.y * reach / 2, dir, reach, wd, h, col);
+                arms += 1;
+            }
+            if arms == 0 box(cx, 0, cz, 0.96, h, wd, col);
             pile = false;
         case .CAMP;
             roof(cx - 0.12, 0, cz - 0.12, 0.5, 0.38, 0.55, col);  // tent
@@ -1034,10 +1123,10 @@ draw_build_bar :: ()
     {
         kind := cast(Bld) k;
         if kind == .WINDBREAK && mod(.WINDBREAK) < 1 continue;
-        r := rect(x, y + 6, 112, BUILD_BAR_H - 12);
-        if button(r, bld_defs[k].name, active = g.tool == k) { g.tool = ifx g.tool == k then -1 else k; g.selected = -1; }
+        r := rect(x, y + 6, 98, BUILD_BAR_H - 12);
+        if button(r, bld_defs[k].name, active = g.tool == k, size = 16) { g.tool = ifx g.tool == k then -1 else k; g.selected = -1; }
         if rl.CheckCollisionPointRec(g.mouse, r) text(r.x, y - 44, tprint("Cost:%", stock_text(bld_defs[k].cost)), 18, rl.YELLOW);
-        x += 116;
+        x += 102;
     }
     r := rect(x + 12, y + 6, 124, BUILD_BAR_H - 12);
     if button(r, "Mark trees", active = g.tool == TOOL_CHOP) { g.tool = ifx g.tool == TOOL_CHOP then -1 else TOOL_CHOP; g.selected = -1; }
@@ -1065,7 +1154,14 @@ draw_info_panel :: (b: *Building)
     if d.max_hp > 0 line(tprint("HP: %/%", cast(int) b.hp, cast(int) d.max_hp));
     if !b.built || b.repairing line(tprint("Missing:%", stock_text(b.need)));
     if d.role == .STORAGE line(tprint("Stored:%", stock_text(b.stock)));
-    else if b.kind != .ROAD line(tprint("Output:%", stock_text(b.stock)));
+    else if b.kind != .ROAD && d.wall_tier == 0 line(tprint("Output:%", stock_text(b.stock)));
+    if d.wall_tier > 0
+    {
+        cut := "";
+        for k: 0..d.wall_tier-1 cut = tprint("% -%", cut, d.wall_tier - k);
+        line(tprint("Wall tier %. Cuts tiers behind:%", d.wall_tier, cut));
+        line(tprint("Withstands tier %. Blocks walking.", d.wall_tier), COL_DIM);
+    }
     if d.role == .PROCESS
     {
         line(tprint("Input:%", stock_text(b.input)));
